@@ -1,0 +1,21 @@
+[package]
+name = "syringe"
+version = "0.1.0"
+edition = "2024"
+description = "Roblox FastFlag manager for Linux: Sober, Mocktail, Nightcap and Tophat"
+license-file = "LICENSE"
+repository = "https://github.com/nemesisprojectstudios/syringe"
+readme = "README.md"
+
+[dependencies]
+eframe = "0.38.0"
+ksni = { version = "0.4.0", features = ["blocking"] }
+miniz_oxide = "0.9.1"
+ramona = { path = "../Ramona" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
