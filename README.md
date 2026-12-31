@@ -14,7 +14,7 @@ Use a throwaway one.
 | Tophat | yes | tested on Roblox 2.749 |
 | Mocktail | yes | tested on Roblox 2.736 |
 | Nightcap | yes | refuses access; needs "Attach as administrator" |
-| Sober | yes | client and flag table located on Roblox 2.750; needs "Attach as administrator" (live writes not tested) |
+| Sober | yes | tested on Sober 1.9.0 with Roblox 2.750; needs "Attach as administrator" |
 
 Mocktail and Tophat can be read without a password when Syringe starts them,
 from its Launch button or a Play link. A client started elsewhere needs

@@ -302,8 +302,8 @@ pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
     })
 }
 
-/// Sober loads the client from a memory file without a name.
-const UNNAMED: &str = "/memfd: (deleted)";
+/// Sober loads the client from a memory file, whose name differs by version.
+const MEMORY_FILE: &str = "/memfd:";
 /// The client's code is over 100 MiB; graphics drivers use small memory files.
 const MIN_CLIENT_CODE: u64 = 64 << 20;
 
@@ -312,19 +312,20 @@ const MIN_CLIENT_CODE: u64 = 64 << 20;
 /// game's other memory can stall it.
 pub fn client_regions(all: &[MemRegion]) -> Vec<MemRegion> {
     let named = |r: &MemRegion| r.name.contains("/libroblox.so");
-    let unnamed = |r: &MemRegion| r.name == UNNAMED;
     let has_name = all.iter().any(named);
-    let mut out = Vec::new();
+    let mut out: Vec<MemRegion> = Vec::new();
     let mut end = None;
     let mut zeroed = false;
     for r in all {
         let follows = end == Some(r.start);
         let library = if has_name {
             named(r)
-        } else if out.is_empty() {
-            unnamed(r) && r.perms.contains('x') && r.end - r.start >= MIN_CLIENT_CODE
+        } else if let Some(first) = out.first() {
+            follows && r.name == first.name
         } else {
-            follows && unnamed(r)
+            r.name.starts_with(MEMORY_FILE)
+                && r.perms.contains('x')
+                && r.end - r.start >= MIN_CLIENT_CODE
         };
         let anonymous = follows && r.name == "[anon]";
         let zeroes = anonymous && r.perms.starts_with("rw");
@@ -579,7 +580,7 @@ mod tests {
         };
         const MB: u64 = 1 << 20;
         // As mapped by Sober 1.8 with Roblox 2.750.
-        let sober = regions(&[
+        let mut sober = regions(&[
             (
                 0,
                 78 * MB,
@@ -602,6 +603,17 @@ mod tests {
         assert_eq!(sizes, [110, 5, 1, 16]);
         // Sober's helper processes hold no client.
         assert!(client_regions(&sober[..3]).is_empty());
+        // Sober 1.9 names the memory file.
+        for r in &mut sober[3..] {
+            r.name = r.name.replace("memfd:", "memfd:libroblox.so");
+        }
+        let renamed = client_regions(&sober);
+        assert!(
+            found
+                .iter()
+                .map(|r| r.start)
+                .eq(renamed.iter().map(|r| r.start))
+        );
 
         let named = regions(&[
             (0, 110 * MB, "r-xp", "/x/libroblox.so"),
