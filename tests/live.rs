@@ -121,8 +121,14 @@ fn applies_holds_and_reverts() {
         assert_eq!(status(&h, &e.name), Status::Live);
     }
     assert_eq!(status(&h, "FFlagSyringeDoesNotExist"), Status::Unavailable);
-    let file = std::fs::read_to_string(&flag_file).unwrap();
-    assert!(file.contains(&first) && file.contains("FFlagSyringeDoesNotExist"));
+    // Memory only, until flag files are switched on.
+    let file = || std::fs::read_to_string(&flag_file).unwrap_or_default();
+    assert!(!file().contains(&first) && !file().contains("Syringe"));
+    h.lock().store.settings.flag_files = true;
+    h.send(Cmd::Apply { manual: true });
+    wait("flag file", 5, || {
+        file().contains(&first) && file().contains("FFlagSyringeDoesNotExist")
+    });
 
     // Enforcement: act as the client and overwrite two flags.
     assert_eq!(h.lock().store.settings.enforcement_mode, Enforcement::Turbo);

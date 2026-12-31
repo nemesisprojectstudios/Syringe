@@ -44,6 +44,8 @@ pub struct Settings {
     /// Turbo holds every flag; off = only the dynamic (DF…) ones.
     pub enforce_all_flags: bool,
     pub auto_clear_json: bool,
+    /// Also put flags into the runtimes' flag files. Off: memory only.
+    pub flag_files: bool,
     pub history_limit: usize,
     pub scheduled_apply_delay: f32,
     pub offset_dump_keep: usize,
@@ -73,6 +75,7 @@ impl Default for Settings {
             watchdog_interval: 5.0,
             enforce_all_flags: true,
             auto_clear_json: true,
+            flag_files: false,
             history_limit: 20,
             scheduled_apply_delay: 0.0,
             offset_dump_keep: 1,

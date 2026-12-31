@@ -1,8 +1,8 @@
 # Syringe
 
 A native Rust fork of [Roblox Fastflag Manager](https://github.com/4anti/Roblox-Fastflag-Manager)
-for Linux. It edits FastFlags in a runtime's flag file and in the memory of the
-running client, to test whether the upstream approach works on Linux.
+for Linux. It changes FastFlags in the memory of the running client, to test
+whether the upstream approach works on Linux.
 
 Changing a client's memory is against Roblox's terms and can cost an account.
 Use a throwaway one.
@@ -13,15 +13,19 @@ Use a throwaway one.
 | --- | --- | --- |
 | Tophat | yes | tested on Roblox 2.749 |
 | Mocktail | yes | tested on Roblox 2.736 |
-| Nightcap | yes | refuses access; needs "Attach as administrator" (not tested) |
-| Sober | yes | not tested |
+| Nightcap | yes | refuses access; needs "Attach as administrator" |
+| Sober | yes | client and flag table located on Roblox 2.750; needs "Attach as administrator" (live writes not tested) |
 
 Mocktail and Tophat can be read without a password when Syringe starts them,
 from its Launch button or a Play link. A client started elsewhere needs
-administrator rights, because of the kernel's `ptrace_scope`.
+administrator rights, because of the kernel's `ptrace_scope`. Syringe then opens
+your desktop's password window, starting `hyprpolkitagent` or
+`plasma-polkit-agent` if none runs. Do not start Syringe with `sudo`.
 
-Tests so far compare values in memory. Whether a given flag then changes the
-game is up to the client, and Roblox ignores many flags in local files.
+Clients do react to live writes: with every log flag raised in memory only,
+Roblox 2.749 wrote 290,000 log lines at start instead of 190. Some flags are read
+only once during start-up, so a live change comes too late. For those, switch on
+"Also write the runtimes' flag files" in Settings.
 
 ## Features
 
@@ -36,8 +40,8 @@ game is up to the client, and Roblox ignores many flags in local files.
 
 Differences from upstream: no ads, telemetry, anti-tamper code or hidden system
 calls. The Windows version changer is replaced by the runtime's own update. The
-frame cap change is off by default. Text longer than 22 characters goes to the
-flag file only.
+frame cap change and writing flag files are off by default. Text longer than 22
+characters needs flag files.
 
 ## Build
 
@@ -69,3 +73,6 @@ small machine without swap.
 
 [PolyForm Noncommercial 1.0.0](LICENSE), as upstream.
 Required Notice: Copyright (c) 2026 4nti
+
+Ramona, which Syringe includes, stays under the AGPL-3.0-or-later. An additional
+permission in its license allows this combination.

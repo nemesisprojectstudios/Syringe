@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ramona::platform::{self, ProcessInfo};
+use ramona::platform::{self, MemRegion, ProcessInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -181,9 +181,15 @@ impl Runtime {
     /// Returns whether the file changed.
     pub fn write_flags(&self, wanted: &[&Flag], managed: &mut Managed) -> Result<bool, String> {
         let shown = self.flag_file.display();
-        let mut root: Map<String, Value> = match std::fs::read_to_string(&self.flag_file) {
+        let text = std::fs::read_to_string(&self.flag_file);
+        // Sober's own file opens with comments; they stay.
+        let header = match &text {
+            Ok(text) => split_header(text).0.to_string(),
+            Err(_) => String::new(),
+        };
+        let mut root: Map<String, Value> = match text {
             Ok(text) if text.trim().is_empty() => Map::new(),
-            Ok(text) => serde_json::from_str(&text)
+            Ok(text) => serde_json::from_str(split_header(&text).1)
                 .map_err(|e| format!("{shown} is not valid JSON, left alone: {e}"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if wanted.is_empty() {
@@ -216,7 +222,7 @@ impl Runtime {
         if root == before {
             return Ok(false);
         }
-        let text = serde_json::to_string_pretty(&root).unwrap_or_default() + "\n";
+        let text = header + &serde_json::to_string_pretty(&root).unwrap_or_default() + "\n";
         write_atomic(&self.flag_file, text.as_bytes())
             .map_err(|e| format!("cannot write {shown}: {e}"))?;
         Ok(true)
@@ -274,32 +280,64 @@ impl Runtime {
     }
 }
 
-/// Finds the running client among the runtimes' processes.
-pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
-    let mut fallback = None;
-    for p in platform::list_processes().ok()? {
-        let Some(runtime) = runtimes.iter().find(|r| r.owns(&p)) else {
-            continue;
-        };
-        let game = Game {
-            pid: p.pid,
-            runtime: runtime.id.clone(),
-        };
-        let maps = platform::memory_regions(p.pid).unwrap_or_default();
-        if maps.iter().any(|r| is_client(&r.name)) {
-            return Some(game);
-        }
-        // Sober may load the client without a file name in its map.
-        if runtime.family == Family::Sober && p.name == "sober" {
-            fallback = Some(game);
-        }
-    }
-    fallback
+/// Splits off the comment lines a JSON file starts with.
+fn split_header(text: &str) -> (&str, &str) {
+    let len = text
+        .split_inclusive('\n')
+        .take_while(|l| l.trim_start().starts_with("//"))
+        .map(str::len)
+        .sum();
+    text.split_at(len)
 }
 
-/// Whether a mapping's name is the Roblox client library.
-pub fn is_client(mapping: &str) -> bool {
-    mapping.contains("/libroblox.so")
+/// Finds the running client among the runtimes' processes.
+pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
+    platform::list_processes().ok()?.iter().find_map(|p| {
+        let runtime = runtimes.iter().find(|r| r.owns(p))?;
+        let maps = platform::memory_regions(p.pid).ok()?;
+        (!client_regions(&maps).is_empty()).then(|| Game {
+            pid: p.pid,
+            runtime: runtime.id.clone(),
+        })
+    })
+}
+
+/// Sober loads the client from a memory file without a name.
+const UNNAMED: &str = "/memfd: (deleted)";
+/// The client's code is over 100 MiB; graphics drivers use small memory files.
+const MIN_CLIENT_CODE: u64 = 64 << 20;
+
+/// The readable mappings of the Roblox client library, with the zero-filled
+/// data directly behind them. Never anything else: reading gigabytes of a
+/// game's other memory can stall it.
+pub fn client_regions(all: &[MemRegion]) -> Vec<MemRegion> {
+    let named = |r: &MemRegion| r.name.contains("/libroblox.so");
+    let unnamed = |r: &MemRegion| r.name == UNNAMED;
+    let has_name = all.iter().any(named);
+    let mut out = Vec::new();
+    let mut end = None;
+    let mut zeroed = false;
+    for r in all {
+        let follows = end == Some(r.start);
+        let library = if has_name {
+            named(r)
+        } else if out.is_empty() {
+            unnamed(r) && r.perms.contains('x') && r.end - r.start >= MIN_CLIENT_CODE
+        } else {
+            follows && unnamed(r)
+        };
+        let anonymous = follows && r.name == "[anon]";
+        let zeroes = anonymous && r.perms.starts_with("rw");
+        let gap = anonymous && !has_name && !zeroed && r.perms.starts_with("---");
+        if library || zeroes || gap {
+            end = Some(r.end);
+            zeroed |= zeroes;
+            if r.perms.starts_with('r') {
+                out.push(r.clone());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -503,12 +541,14 @@ mod tests {
     #[test]
     fn sober_flags_live_in_a_section() {
         let r = runtime(Family::Sober, "sober");
-        std::fs::write(&r.flag_file, "{\"use_opengl\": true}").unwrap();
+        let header = "// !!! STOP !!!\n// Read the \"manual\".\n";
+        std::fs::write(&r.flag_file, format!("{header}{{\"use_opengl\": true}}")).unwrap();
         let mut managed = Managed::new();
         let (a, b) = (Flag::new("FFlagA", "True"), Flag::new("DFIntB", "5"));
         r.write_flags(&[&a, &b], &mut managed).unwrap();
         let read = || -> Value {
-            serde_json::from_str(&std::fs::read_to_string(&r.flag_file).unwrap()).unwrap()
+            let text = std::fs::read_to_string(&r.flag_file).unwrap();
+            serde_json::from_str(text.strip_prefix(header).unwrap()).unwrap()
         };
         assert_eq!(
             read(),
@@ -517,6 +557,59 @@ mod tests {
         r.write_flags(&[], &mut managed).unwrap();
         assert_eq!(read(), json!({"use_opengl": true, "fflags": {}}));
         std::fs::remove_dir_all(&r.app_data).unwrap();
+    }
+
+    #[test]
+    fn finds_the_client_library() {
+        let regions = |rows: &[(u64, u64, &str, &str)]| -> Vec<MemRegion> {
+            let mut start = 0x7000_0000;
+            rows.iter()
+                .map(|(gap, len, perms, name)| {
+                    start += gap;
+                    let r = MemRegion {
+                        start,
+                        end: start + len,
+                        perms: perms.to_string(),
+                        name: name.to_string(),
+                    };
+                    start = r.end;
+                    r
+                })
+                .collect()
+        };
+        const MB: u64 = 1 << 20;
+        // As mapped by Sober 1.8 with Roblox 2.750.
+        let sober = regions(&[
+            (
+                0,
+                78 * MB,
+                "r-xp",
+                "/usr/lib/libnvidia-gpucomp.so.620.85.02",
+            ),
+            (0, 2 * MB, "r-xp", "/memfd: (deleted)"),
+            (0, 7 * MB, "rw-p", "[anon]"),
+            (0, 110 * MB, "r-xp", "/memfd: (deleted)"),
+            (0, 0x3000, "---p", "[anon]"),
+            (0, 5 * MB, "r--p", "/memfd: (deleted)"),
+            (0, 0x3000, "---p", "[anon]"),
+            (0, MB, "rw-p", "/memfd: (deleted)"),
+            (0, 16 * MB, "rw-p", "[anon]"),
+            (0, 0x1000, "---p", "[anon]"),
+            (0, 200 * MB, "rw-p", "[anon]"),
+        ]);
+        let found = client_regions(&sober);
+        let sizes: Vec<u64> = found.iter().map(|r| (r.end - r.start) / MB).collect();
+        assert_eq!(sizes, [110, 5, 1, 16]);
+        // Sober's helper processes hold no client.
+        assert!(client_regions(&sober[..3]).is_empty());
+
+        let named = regions(&[
+            (0, 110 * MB, "r-xp", "/x/libroblox.so"),
+            (0, MB, "rw-p", "/x/libroblox.so"),
+            (0, 16 * MB, "rw-p", "[anon]"),
+            (MB, 90 * MB, "r-xp", "/memfd: (deleted)"),
+        ]);
+        assert_eq!(client_regions(&named).len(), 3);
     }
 
     #[test]

@@ -171,6 +171,9 @@ pub struct Engine {
     next_watchdog: Instant,
     last_key: Option<Instant>,
     scan_failures: u32,
+    /// Memory opened for a client whose scan has not succeeded yet, so that
+    /// trying again does not ask for the password again.
+    opened: Option<(u32, Process)>,
 }
 
 /// Starts the worker and returns the handle to it.
@@ -222,6 +225,7 @@ impl Engine {
             next_watchdog: Instant::now(),
             last_key: None,
             scan_failures: 0,
+            opened: None,
         };
         (handle, engine)
     }
@@ -342,6 +346,7 @@ impl Engine {
         let runtimes = self.handle.lock().runtimes.clone();
         let Some(game) = runtimes::find_game(&runtimes) else {
             self.scan_failures = 0;
+            self.opened = None;
             self.denied = None;
             self.handle.lock().link = Link::Waiting;
             return;
@@ -351,8 +356,11 @@ impl Engine {
         }
         if let Err(e) = self.attach(&game) {
             self.scan_failures += 1;
+            // Reading over and over slows the client down.
+            let wait = Duration::from_secs(1 << self.scan_failures.min(5));
+            self.next_monitor = Instant::now() + wait;
             // The first attempts usually meet a client that still loads.
-            if self.scan_failures == 5 {
+            if self.scan_failures == 3 {
                 self.say(Level::Warn, format!("Still trying to attach: {e}"));
             }
         }
@@ -367,7 +375,7 @@ impl Engine {
             s.link = Link::Waiting;
             s.registry = None;
             s.held = 0;
-            let in_file = s.store.settings.auto_apply;
+            let in_file = s.store.settings.auto_apply && s.store.settings.flag_files;
             for f in &mut s.store.flags {
                 f.status = if in_file && f.enabled {
                     Status::FileOnly
@@ -384,45 +392,23 @@ impl Engine {
     }
 
     fn attach(&mut self, game: &Game) -> Result<(), String> {
-        let direct = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(format!("/proc/{}/mem", game.pid));
-        let refused = matches!(&direct, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
-        let allowed = self.elevate || self.handle.lock().store.settings.auto_elevate;
-        if refused && !allowed {
-            self.denied = Some(game.pid);
-            let mut s = self.handle.lock();
-            s.link = Link::NeedsAdmin(game.clone());
-            s.say(
-                Level::Warn,
-                if self.children.is_empty() {
-                    "The client refuses access: attach as administrator, or start it from Syringe"
-                } else {
-                    // Seen with Nightcap: the process marks itself undumpable.
-                    "The client shields its memory: attach as administrator"
-                },
-            );
-            return Ok(());
-        }
-        self.elevate = false;
-        self.handle.lock().link = Link::Loading(game.clone());
-        if refused {
-            self.busy("Waiting for your password", 0.0);
-        }
-        let process = Process::open(game.pid);
-        self.idle();
-        let process = process.inspect_err(|e| {
-            // Do not open one password dialog after the other.
-            self.denied = Some(game.pid);
-            let mut s = self.handle.lock();
-            s.link = Link::NeedsAdmin(game.clone());
-            s.say(Level::Bad, e.clone());
-        })?;
-        if process.read_only() {
-            self.say(Level::Warn, "The client's memory opened read-only");
-        }
-        let registry = Arc::new(self.scan(&process)?);
+        let process = match self.opened.take() {
+            Some((pid, process)) if pid == game.pid => process,
+            _ => match self.open(game)? {
+                Some(process) => process,
+                None => return Ok(()),
+            },
+        };
+        let registry = match self.scan(&process) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                // A lost helper cannot be used again.
+                if process.regions().is_ok() {
+                    self.opened = Some((game.pid, process));
+                }
+                return Err(e);
+            }
+        };
         self.scan_failures = 0;
         self.say(
             Level::Good,
@@ -464,6 +450,50 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Opens the client's memory. None: it needs administrator rights, and
+    /// the user has not asked for them.
+    fn open(&mut self, game: &Game) -> Result<Option<Process>, String> {
+        let direct = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(format!("/proc/{}/mem", game.pid));
+        let refused = matches!(&direct, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+        let allowed = self.elevate || self.handle.lock().store.settings.auto_elevate;
+        if refused && !allowed {
+            self.denied = Some(game.pid);
+            let mut s = self.handle.lock();
+            s.link = Link::NeedsAdmin(game.clone());
+            s.say(
+                Level::Warn,
+                if self.children.is_empty() {
+                    "The client refuses access: attach as administrator, or start it from Syringe"
+                } else {
+                    // Seen with Nightcap: the process marks itself undumpable.
+                    "The client shields its memory: attach as administrator"
+                },
+            );
+            return Ok(None);
+        }
+        self.elevate = false;
+        self.handle.lock().link = Link::Loading(game.clone());
+        if refused {
+            self.busy("Waiting for your password", 0.0);
+        }
+        let process = Process::open(game.pid);
+        self.idle();
+        let process = process.inspect_err(|e| {
+            // Do not open one password dialog after the other.
+            self.denied = Some(game.pid);
+            let mut s = self.handle.lock();
+            s.link = Link::NeedsAdmin(game.clone());
+            s.say(Level::Bad, e.clone());
+        })?;
+        if process.read_only() {
+            self.say(Level::Warn, "The client's memory opened read-only");
+        }
+        Ok(Some(process))
     }
 
     fn scan(&self, process: &Process) -> Result<Registry, String> {
@@ -563,24 +593,30 @@ impl Engine {
             return;
         }
         let files_ok = self.write_files();
+        let in_file = self.handle.lock().store.settings.flag_files;
         if self.attached.is_some() {
             self.apply_memory();
         } else {
             let mut s = self.handle.lock();
             let mut count = 0;
             for f in s.store.flags.iter_mut().filter(|f| f.enabled) {
-                f.status = if files_ok {
-                    Status::FileOnly
-                } else {
-                    Status::Failed
+                f.status = match (files_ok, in_file) {
+                    (false, _) => Status::Failed,
+                    (true, true) => Status::FileOnly,
+                    (true, false) => Status::Idle,
                 };
                 count += 1;
             }
             if manual && files_ok {
-                s.say(
-                    Level::Good,
-                    format!("Saved {count} flags for the next launch"),
-                );
+                if in_file {
+                    let text = format!("Saved {count} flags for the next launch");
+                    s.say(Level::Good, text);
+                } else {
+                    s.say(
+                        Level::Warn,
+                        format!("Not attached to a client: {count} flags wait for one"),
+                    );
+                }
             }
         }
         if manual && files_ok && self.handle.lock().store.settings.apply_sound {
@@ -606,8 +642,10 @@ impl Engine {
             .collect()
     }
 
+    /// With flag files off this takes Syringe's earlier entries out.
     fn write_files(&self) -> bool {
-        let wanted = self.wanted();
+        let in_file = self.handle.lock().store.settings.flag_files;
+        let wanted = if in_file { self.wanted() } else { vec![] };
         self.sync_files(&wanted.iter().collect::<Vec<_>>())
     }
 
@@ -641,7 +679,16 @@ impl Engine {
         for flag in &wanted {
             results.push((flag.name.clone(), a.write(flag)));
         }
+        let changed = results.iter().filter(|(_, r)| r.wrote).count();
         let mut s = self.handle.lock();
+        if !s.store.settings.flag_files {
+            for (_, r) in &mut results {
+                if r.status == Status::FileOnly {
+                    r.status = Status::Failed;
+                    r.error = Some("text over 22 characters needs flag files".into());
+                }
+            }
+        }
         let count = |st| results.iter().filter(|(_, r)| r.status == st).count();
         let (live, file, missing, failed) = (
             count(Status::Live),
@@ -670,7 +717,8 @@ impl Engine {
                     Level::Warn
                 },
                 format!(
-                    "Applied: {live} live, {file} through the file only, {missing} not native, \
+                    "Applied: {live} live ({changed} changed in memory, the rest already had \
+                     the value), {file} through the file only, {missing} not native, \
                      {failed} failed"
                 ),
             );
@@ -1141,4 +1189,31 @@ fn latest_release() -> Result<String, String> {
         .as_str()
         .map(String::from)
         .ok_or_else(|| "no published release found".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_scan_keeps_the_opened_memory() {
+        let dir = std::env::temp_dir().join(format!("syringe-engine-{}", std::process::id()));
+        let (_, mut engine) = Engine::new(Store::open(dir.clone()), vec![]);
+        // A child, so that no password is needed; it holds no flags.
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let game = Game {
+            pid: child.id(),
+            runtime: "test".into(),
+        };
+        let first = engine.attach(&game);
+        let kept = engine.opened.as_ref().map(|(pid, _)| *pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Uses the kept memory: opening a dead process would set `denied`.
+        let second = engine.attach(&game);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(first.is_err() && second.is_err());
+        assert_eq!(kept, Some(game.pid));
+        assert!(engine.denied.is_none() && engine.opened.is_none());
+    }
 }

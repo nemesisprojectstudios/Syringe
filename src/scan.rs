@@ -15,10 +15,10 @@
 
 use std::collections::HashMap;
 
-use ramona::platform::{MemRegion, Process};
+use ramona::platform::Process;
 
 use crate::flags::{Type, bare, parse_bool, split_name};
-use crate::runtimes::is_client;
+use crate::runtimes::client_regions;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -71,8 +71,6 @@ const SCOPE_SYNCED: u32 = 4;
 
 /// Longest string libc++ keeps inside the 24-byte object.
 pub const MAX_INLINE_STRING: usize = 22;
-/// Unnamed regions above this are allocator arenas, never the client image.
-const MAX_REGION: u64 = 256 << 20;
 /// A client has about 14,000 flags; far fewer means the scan went wrong.
 const MIN_FLAGS: usize = 1000;
 
@@ -125,34 +123,9 @@ fn read_u32(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().expect("four bytes"))
 }
 
-/// The regions holding the client: its file mappings plus the zero-filled
-/// data that directly follows them. Without a named mapping, everything of
-/// plausible size.
-fn image_regions(all: &[MemRegion]) -> Vec<MemRegion> {
-    let mut out: Vec<MemRegion> = Vec::new();
-    for r in all {
-        let continues = out.last().is_some_and(|last| {
-            last.end == r.start && r.name == "[anon]" && r.perms.starts_with("rw")
-        });
-        if is_client(&r.name) || continues {
-            out.push(r.clone());
-        }
-    }
-    if out.is_empty() {
-        out = all
-            .iter()
-            .filter(|r| r.end - r.start <= MAX_REGION && !r.name.starts_with("[v"))
-            .cloned()
-            .collect();
-    }
-    out.retain(|r| r.perms.starts_with('r'));
-    out.sort_by_key(|r| r.start);
-    out
-}
-
 /// Reads the client image and lists its flags. `progress` gets 0.0..=1.0.
 pub fn scan(process: &Process, progress: &mut dyn FnMut(f32)) -> Result<Registry, String> {
-    let regions = image_regions(&process.regions()?);
+    let regions = client_regions(&process.regions()?);
     let total: u64 = regions.iter().map(|r| r.end - r.start).sum();
     let mut image = Image { blocks: Vec::new() };
     let mut done = 0;
@@ -259,7 +232,8 @@ fn decode(image: &Image) -> Registry {
     }
     if rows.len() < MIN_FLAGS {
         rows.clear();
-        for block in image.blocks.iter().filter(|b| b.writable && !b.code) {
+        // Sober write-protects the part that holds the table.
+        for block in image.blocks.iter().filter(|b| !b.code) {
             table_rows(block, &mut rows);
         }
     }
@@ -574,13 +548,23 @@ mod tests {
         let cell_b = f.words(&[60, b, 4]);
         let cell_s = f.words(&[0x69_4804, 0, 0]);
         let cell_log = f.words(&[0x306, b, 0]);
+        let table = f.data.len();
         f.words(&[a, 8, cell_a, 1]);
         f.words(&[b, 4, cell_b, 2 << 32 | 2]);
         f.words(&[s, 5, cell_s, 3 << 32 | 1]);
         f.words(&[b, 4, cell_log, 4 << 32 | 1]);
         // Its cell names another flag, so this row must go.
         f.words(&[s, 5, cell_a, 1]);
-        let r = decode(&f.image());
+        let mut image = f.image();
+        // Write-protected, as in Sober.
+        let data = image.blocks[1].data.split_off(table);
+        image.blocks.push(Block {
+            start: BASE + 0x1000 + table as u64,
+            writable: false,
+            code: false,
+            data,
+        });
+        let r = decode(&image);
         let names: Vec<_> = r.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,

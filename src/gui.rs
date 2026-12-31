@@ -523,9 +523,9 @@ fn status_text(p: &Palette, status: Status) -> (&'static str, Color32, &'static 
             "Saved in the runtime's flag file; the client reads it when it starts",
         ),
         Status::Unavailable => (
-            "file only",
+            "not native",
             p.dim,
-            "Not a native flag of this client. The flag file still sets it, \
+            "Not a native flag of this client. Only the flag file can set it, \
              in case Lua code asks for it",
         ),
         Status::Failed => ("failed", p.bad, "Writing failed; see the log"),
@@ -1341,7 +1341,7 @@ impl App {
         dim(
             ui,
             &v.p,
-            "Flag files are kept in step for every runtime. Launch starts the selected one.",
+            "Launch starts the selected one. Its flag file is used only if Settings says so.",
         );
         ui.add_space(6.0);
         for r in &runtimes {
@@ -1410,6 +1410,24 @@ impl App {
                         .suffix(" s"),
                 );
             });
+            let files = ui.checkbox(
+                &mut n.flag_files,
+                "Also write the runtimes' flag files, which clients read when they start",
+            );
+            if files
+                .on_hover_text(
+                    "Off: flags change in memory only. Some are read once during start-up, \
+                     so they need the file.",
+                )
+                .changed()
+            {
+                self.save_settings(&n);
+                self.h.send(if n.flag_files && n.auto_apply {
+                    Cmd::Apply { manual: false }
+                } else {
+                    Cmd::ClearFiles
+                });
+            }
             ui.checkbox(
                 &mut n.auto_clear_json,
                 "Clear the flag files when the client closes (only without automatic apply)",

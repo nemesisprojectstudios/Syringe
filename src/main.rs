@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -59,6 +59,14 @@ enum Ask {
 }
 
 fn run(link: Option<String>, window: bool) -> Result<(), String> {
+    // As root it would use root's settings and start Roblox as root.
+    if std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0) {
+        return Err(
+            "start it as your normal user, without sudo. Use \"Attach as \
+                    administrator\" in the window; it asks for your password"
+                .into(),
+        );
+    }
     let path = socket_path();
     if let Ok(mut running) = UnixStream::connect(&path) {
         let request = link.map_or_else(|| "show".into(), |l| format!("link {l}"));
