@@ -7,6 +7,8 @@ use std::fs::File;
 #[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -113,6 +115,65 @@ const KEYS: [(&str, u16, u8); 88] = [
 const EVENT_SIZE: usize = 24;
 #[cfg(unix)]
 const O_NONBLOCK: i32 = 0o4000;
+#[cfg(unix)]
+const EV_KEY: u16 = 1;
+
+/// The kernel's struct pollfd.
+#[cfg(unix)]
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+/// The kernel's struct input_mask: which events a reader gets.
+#[cfg(unix)]
+#[repr(C)]
+struct InputMask {
+    kind: u32,
+    size: u32,
+    bits: u64,
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, count: std::ffi::c_ulong, timeout: i32) -> i32;
+    fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+}
+
+/// Lets only keys through, so that moving the mouse does not wake Syringe a
+/// thousand times a second. Old kernels refuse; then it only costs time.
+#[cfg(unix)]
+fn only_keys(device: &File) {
+    const EVIOCSMASK: std::ffi::c_ulong = 0x4010_4593;
+    let kinds = [1u8 << EV_KEY, 0, 0, 0];
+    let mask = InputMask {
+        kind: 0,
+        size: kinds.len() as u32,
+        bits: kinds.as_ptr() as u64,
+    };
+    unsafe { ioctl(device.as_raw_fd(), EVIOCSMASK, &mask) };
+}
+
+/// Sleeps until a device has something to read, at most this long.
+#[cfg(unix)]
+fn wait(devices: &[(PathBuf, File)], timeout: Duration) {
+    const POLLIN: i16 = 1;
+    let mut fds: Vec<PollFd> = devices
+        .iter()
+        .map(|(_, device)| PollFd {
+            fd: device.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        })
+        .collect();
+    // Rounded up, or the last part of a millisecond would be spent spinning.
+    let timeout = timeout.as_millis() as i32 + 1;
+    if unsafe { poll(fds.as_mut_ptr(), fds.len() as _, timeout) } < 0 {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
 
 /// Key presses (not releases or repeats) in a batch of input events.
 #[cfg(unix)]
@@ -121,7 +182,7 @@ fn presses(raw: &[u8]) -> impl Iterator<Item = &'static str> + '_ {
         let field = |i: usize| u16::from_ne_bytes([ev[i], ev[i + 1]]);
         let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
         let code = field(18);
-        (field(16) == 1 && value == 1)
+        (field(16) == EV_KEY && value == 1)
             .then(|| KEYS.iter().find(|(_, c, _)| *c == code).map(|(n, ..)| *n))
             .flatten()
     })
@@ -143,7 +204,10 @@ fn open_devices(open: &mut Vec<(PathBuf, File)>) {
             .read(true)
             .custom_flags(O_NONBLOCK)
             .open(&path);
-        open.extend(file.ok().map(|f| (path, f)));
+        if let Ok(file) = file {
+            only_keys(&file);
+            open.push((path, file));
+        }
     }
 }
 
@@ -178,7 +242,9 @@ pub fn start(handle: Handle) {
                 look_again = Instant::now() + Duration::from_secs(5);
                 open_devices(&mut devices);
                 let mut s = handle.lock();
-                s.hotkeys_available = !devices.is_empty();
+                if s.hotkeys_available == devices.is_empty() {
+                    s.hotkeys_available = !devices.is_empty();
+                }
                 if first && devices.is_empty() {
                     s.say(
                         Level::Warn,
@@ -201,7 +267,10 @@ pub fn start(handle: Handle) {
             for key in pressed {
                 dispatch(&handle, key);
             }
-            std::thread::sleep(Duration::from_millis(15));
+            wait(
+                &devices,
+                look_again.saturating_duration_since(Instant::now()),
+            );
         }
     });
 }

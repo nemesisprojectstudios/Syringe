@@ -3,9 +3,15 @@
 
 use std::collections::BTreeMap;
 #[cfg(unix)]
+use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use ramona::platform::{self, MemRegion, Process};
 use serde::{Deserialize, Serialize};
@@ -284,17 +290,6 @@ impl Runtime {
         })
     }
 
-    #[cfg(unix)]
-    fn owns(&self, p: &platform::ProcessInfo) -> bool {
-        let read = |f: &str| std::fs::read(format!("/proc/{}/{f}", p.pid)).unwrap_or_default();
-        if self.family == Family::Tophat {
-            let cmdline = read("cmdline");
-            let arg0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
-            return arg0 == b"tophat" || arg0.ends_with(b"/tophat");
-        }
-        String::from_utf8_lossy(&read("cgroup")).contains(&format!("app-flatpak-{}-", self.id))
-    }
-
     /// Writes the wanted flags into the runtime's flag file. Entries Syringe
     /// did not write stay as they are; `managed` remembers what it replaced.
     /// Returns whether the file changed.
@@ -428,13 +423,140 @@ fn split_header(text: &str) -> (&str, &str) {
 /// Finds the running client among the runtimes' processes.
 #[cfg(unix)]
 pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
-    platform::list_processes().ok()?.iter().find_map(|p| {
-        let runtime = runtimes.iter().find(|r| r.owns(p))?;
-        let maps = platform::memory_regions(p.pid).ok()?;
-        (!client_regions(&maps).is_empty()).then(|| Game {
-            pid: p.pid,
-            runtime: runtime.id.clone(),
+    Finder::default().find(runtimes)
+}
+
+/// Looks for the client again and again. Nearly all processes have nothing to
+/// do with Roblox, so they are not examined every time.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct Finder;
+
+#[cfg(windows)]
+impl Finder {
+    pub fn find(&mut self, runtimes: &[Runtime]) -> Option<Game> {
+        find_game(runtimes)
+    }
+}
+
+/// Looks for the client again and again. Nearly all processes have nothing to
+/// do with Roblox, so they are not examined every time.
+#[cfg(unix)]
+#[derive(Default)]
+pub struct Finder {
+    /// The process id the kernel gave out last, also to a thread.
+    newest: u32,
+    /// When each process was first seen.
+    seen: HashMap<u32, Instant>,
+    /// Processes of a runtime, and the runtime's place in the list.
+    owned: BTreeMap<u32, usize>,
+    examined_all: Option<Instant>,
+}
+
+#[cfg(unix)]
+impl Finder {
+    pub fn find(&mut self, runtimes: &[Runtime]) -> Option<Game> {
+        /// A process may still turn into another program or move to its
+        /// sandbox's group while it is this young.
+        const YOUNG: Duration = Duration::from_secs(2);
+        /// Programs started in an old shell with `exec` keep its id.
+        const ALL: Duration = Duration::from_secs(2);
+
+        let now = Instant::now();
+        let all = self.examined_all.is_none_or(|t| now - t >= ALL);
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        let newest = load.trim_end().rsplit(' ').next();
+        let newest: u32 = newest.and_then(|n| n.parse().ok()).unwrap_or_default();
+        let before = std::mem::replace(&mut self.newest, newest);
+        if !all {
+            // Ids are given out in order; below the last one they started over,
+            // and the next look at all processes finds those.
+            for pid in before + 1..=newest {
+                self.seen.entry(pid).or_insert(now);
+            }
+        } else {
+            let pids: HashSet<u32> = std::fs::read_dir("/proc")
+                .ok()?
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                .collect();
+            self.seen.retain(|pid, _| pids.contains(pid));
+            self.owned.retain(|pid, _| pids.contains(pid));
+            for pid in pids {
+                self.seen.entry(pid).or_insert(now);
+            }
+        }
+        let groups: Vec<Option<String>> = runtimes
+            .iter()
+            .map(|r| (r.family != Family::Tophat).then(|| format!("app-flatpak-{}-", r.id)))
+            .collect();
+        for (pid, first) in &self.seen {
+            if !all && now - *first >= YOUNG {
+                continue;
+            }
+            // A thread has its process's files, but is none itself.
+            match owner(*pid, &groups).filter(|_| all || leads(*pid)) {
+                Some(i) => self.owned.insert(*pid, i),
+                None => self.owned.remove(pid),
+            };
+        }
+        if all {
+            self.examined_all = Some(now);
+        }
+        self.owned.iter().find_map(|(pid, i)| {
+            let maps = platform::memory_regions(*pid).ok()?;
+            (!client_regions(&maps).is_empty()).then(|| Game {
+                pid: *pid,
+                runtime: runtimes[*i].id.clone(),
+            })
         })
+    }
+}
+
+/// Whether a client may still be starting.
+pub fn is_young(pid: u32) -> bool {
+    let started = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name before it may hold spaces. In hundredths of a second.
+        let start: f64 = stat.rsplit(')').next()?.split(' ').nth(20)?.parse().ok()?;
+        let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+        let uptime: f64 = uptime.split(' ').next()?.parse().ok()?;
+        Some(uptime - start / 100.0)
+    };
+    // Unknown, as always on Windows: better wait for nothing.
+    started().is_none_or(|age| age < 15.0)
+}
+
+/// Whether the id is a process and not one of its threads.
+#[cfg(unix)]
+fn leads(pid: u32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    status.contains(&format!("\nTgid:\t{pid}\n"))
+}
+
+/// Which runtime a process belongs to. `groups`: what the control group of
+/// each contains; None for Tophat, which is known by its name.
+#[cfg(unix)]
+fn owner(pid: u32, groups: &[Option<String>]) -> Option<usize> {
+    let mut buf = [0; 4096];
+    let mut read = |f: &str| {
+        let mut file = std::fs::File::open(format!("/proc/{pid}/{f}")).ok()?;
+        let len = file.read(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+    };
+    // Empty for the kernel's own threads, often half of the list.
+    let command = read("cmdline").filter(|c| !c.is_empty())?;
+    let program = command.split('\0').next().unwrap_or_default();
+    let tophat = program == "tophat" || program.ends_with("/tophat");
+    let group = groups
+        .iter()
+        .any(Option::is_some)
+        .then(|| read("cgroup"))
+        .flatten()
+        .unwrap_or_default();
+    groups.iter().position(|g| match g {
+        None => tophat,
+        Some(name) => group.contains(name),
     })
 }
 

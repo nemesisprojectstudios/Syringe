@@ -3,20 +3,22 @@
 //! Everything that touches a game process runs on this one thread. The window
 //! edits the shared state and sends commands.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::process::Child;
 #[cfg(unix)]
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ramona::platform::{self, Process};
 
 use crate::flags::{Flag, Status, Type, bare, same_value};
-use crate::runtimes::{self, Game, Runtime};
-use crate::scan::{self, Entry, Raw, Registry};
+use crate::runtimes::{self, Finder, Game, Runtime};
+use crate::scan::{self, Cells, Entry, Raw, Registry};
 use crate::store::{Enforcement, Store, config_dir, data_dir, now, write_atomic};
 
 #[derive(Debug)]
@@ -75,14 +77,12 @@ pub enum Link {
 
 pub struct Shared {
     pub store: Store,
-    pub runtimes: Vec<Runtime>,
+    pub runtimes: Arc<Vec<Runtime>>,
     pub link: Link,
     pub registry: Option<Arc<Registry>>,
     pub log: VecDeque<Line>,
     /// What the worker is doing right now, and how far along it is.
     pub busy: Option<(String, f32)>,
-    /// How often the client's own writes were undone since attaching.
-    pub held: u64,
     /// Set while the window waits for a key; hotkeys rest meanwhile.
     pub capture: Capture,
     pub hotkeys_available: bool,
@@ -120,19 +120,87 @@ impl Shared {
     }
 }
 
+struct State {
+    shared: Mutex<Shared>,
+    /// Counts the changes to `shared`, so that nobody has to look for them.
+    revision: AtomicU64,
+    /// How often the client's own writes were undone since attaching.
+    held: AtomicU64,
+    on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
 #[derive(Clone)]
 pub struct Handle {
-    state: Arc<Mutex<Shared>>,
+    state: Arc<State>,
     tx: Sender<Cmd>,
 }
 
 impl Handle {
-    pub fn lock(&self) -> MutexGuard<'_, Shared> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn lock(&self) -> Guard<'_> {
+        let shared = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
+        Guard {
+            shared: Some(shared),
+            changed: false,
+            state: &self.state,
+        }
     }
 
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.state.revision.load(Ordering::Acquire)
+    }
+
+    pub fn held(&self) -> u64 {
+        self.state.held.load(Ordering::Relaxed)
+    }
+
+    /// Calls `f` after every change of the shared state, on any thread.
+    pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.state.on_change.set(Box::new(f));
+    }
+
+    pub fn notify(&self) {
+        if let Some(f) = self.state.on_change.get() {
+            f();
+        }
+    }
+}
+
+/// The locked state. Borrowing it mutably counts as a change.
+pub struct Guard<'a> {
+    /// None only while it is dropped.
+    shared: Option<MutexGuard<'a, Shared>>,
+    changed: bool,
+    state: &'a State,
+}
+
+impl Deref for Guard<'_> {
+    type Target = Shared;
+    fn deref(&self) -> &Shared {
+        self.shared.as_ref().expect("held until dropped")
+    }
+}
+
+impl DerefMut for Guard<'_> {
+    fn deref_mut(&mut self) -> &mut Shared {
+        self.changed = true;
+        self.shared.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            self.state.revision.fetch_add(1, Ordering::Release);
+            // Whoever is told may lock right away.
+            self.shared = None;
+            if let Some(f) = self.state.on_change.get() {
+                f();
+            }
+        }
     }
 }
 
@@ -141,8 +209,15 @@ const FPS_FLAGS: [&str; 2] = [
     "TaskSchedulerTargetFps",
     "TaskSchedulerLimitTargetFpsTo2402",
 ];
-const TURBO_TICK: Duration = Duration::from_millis(50);
-const MONITOR_TICK: Duration = Duration::from_secs(1);
+/// Turbo waits this many times as long as its last check took, so it stays
+/// below 5 % of one processor core however long the list is.
+const TURBO_REST: u32 = 20;
+const TURBO_MIN: Duration = Duration::from_millis(1);
+const TURBO_MAX: Duration = Duration::from_millis(50);
+/// How often to look for a client. Windows lists all processes each time.
+const SEARCH_TICK: Duration = Duration::from_millis(if cfg!(windows) { 500 } else { 100 });
+/// How often to see whether the attached client still runs.
+const ALIVE_TICK: Duration = Duration::from_millis(100);
 /// Keys pressed while the client starts are not meant for it.
 const HOTKEY_GRACE: Duration = Duration::from_secs(5);
 const HOTKEY_COOLDOWN: Duration = Duration::from_millis(200);
@@ -159,6 +234,64 @@ struct Attached {
     rescan_at: Option<Instant>,
 }
 
+/// What a check of the client has to find, prepared so that it takes little
+/// more than reading the cells.
+struct Plan {
+    /// State of the settings and flags it was made from.
+    revision: u64,
+    mode: Enforcement,
+    interval: Duration,
+    flags: Vec<Flag>,
+    all: Round,
+    /// Between full rounds: only what is cheap and safe to race. None: the
+    /// same as `all`.
+    fast: Option<Round>,
+}
+
+struct Round {
+    cells: Cells,
+    /// Per cell: the flag's place in the plan, the entry, the bytes wanted.
+    checks: Vec<(usize, Entry, Raw)>,
+}
+
+impl Round {
+    fn new(registry: &Registry, flags: &[Flag], take: impl Fn(&Flag) -> bool) -> Round {
+        let checks: Vec<(usize, Entry, Raw)> = flags
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| take(f))
+            .flat_map(|(i, f)| {
+                let entries = registry.find(&f.name, f.kind).into_iter();
+                entries.filter_map(move |e| {
+                    let want = scan::encode_value(e.kind, &f.value).ok()??;
+                    Some((i, e.clone(), want))
+                })
+            })
+            .collect();
+        let entries: Vec<&Entry> = checks.iter().map(|(_, e, _)| e).collect();
+        Round {
+            cells: Cells::new(&entries),
+            checks,
+        }
+    }
+
+    /// Places of the flags whose cells do not hold exactly the wanted bytes.
+    fn differing(&mut self, process: &Process) -> Vec<usize> {
+        self.cells.read(process);
+        let holds = |i: usize, entry: &Entry, want: &Raw| {
+            let cell = self.cells.get(i);
+            cell.is_some_and(|c| c.starts_with(want) && entry.owns(c))
+        };
+        let checks = self.checks.iter().enumerate();
+        let mut out: Vec<usize> = checks
+            .filter(|(i, (_, entry, want))| !holds(*i, entry, want))
+            .map(|(_, (flag, ..))| *flag)
+            .collect();
+        out.dedup();
+        out
+    }
+}
+
 pub struct Engine {
     handle: Handle,
     rx: Receiver<Cmd>,
@@ -172,6 +305,10 @@ pub struct Engine {
     next_monitor: Instant,
     next_watchdog: Instant,
     last_key: Option<Instant>,
+    finder: Finder,
+    plan: Option<Plan>,
+    /// How long the last check of the flags took.
+    round: Duration,
     scan_failures: u32,
     /// Memory opened for a client whose scan has not succeeded yet, so that
     /// trying again does not ask for the password again.
@@ -191,12 +328,11 @@ impl Engine {
         let problems = std::mem::take(&mut store.problems);
         let mut shared = Shared {
             store,
-            runtimes,
+            runtimes: Arc::new(runtimes),
             link: Link::Waiting,
             registry: None,
             log: VecDeque::new(),
             busy: None,
-            held: 0,
             capture: Capture::Off,
             hotkeys_available: false,
         };
@@ -213,7 +349,12 @@ impl Engine {
         };
         shared.say(Level::Info, found);
         let handle = Handle {
-            state: Arc::new(Mutex::new(shared)),
+            state: Arc::new(State {
+                shared: Mutex::new(shared),
+                revision: AtomicU64::new(0),
+                held: AtomicU64::new(0),
+                on_change: OnceLock::new(),
+            }),
             tx,
         };
         let engine = Engine {
@@ -228,6 +369,9 @@ impl Engine {
             next_monitor: Instant::now(),
             next_watchdog: Instant::now(),
             last_key: None,
+            finder: Default::default(),
+            plan: None,
+            round: Duration::ZERO,
             scan_failures: 0,
             opened: None,
         };
@@ -260,16 +404,25 @@ impl Engine {
     }
 
     fn tick_length(&self) -> Duration {
-        let turbo = self.attached.as_ref().is_some_and(|a| a.armed)
-            && self.handle.lock().store.settings.enforcement_mode == Enforcement::Turbo;
-        if turbo { TURBO_TICK } else { TURBO_TICK * 4 }
+        match (&self.attached, &self.plan) {
+            (None, _) => SEARCH_TICK,
+            (Some(a), Some(p)) if a.armed && p.mode == Enforcement::Turbo => {
+                (self.round * TURBO_REST).clamp(TURBO_MIN, TURBO_MAX)
+            }
+            _ => ALIVE_TICK,
+        }
     }
 
     /// One round of the background work.
     pub fn tick(&mut self) {
         let now = Instant::now();
         if now >= self.next_monitor {
-            self.next_monitor = now + MONITOR_TICK;
+            self.next_monitor = now
+                + if self.attached.is_some() {
+                    ALIVE_TICK
+                } else {
+                    SEARCH_TICK
+                };
             self.monitor();
         }
         if self.apply_at.is_some_and(|at| now >= at) {
@@ -283,7 +436,7 @@ impl Engine {
         match cmd {
             Cmd::Apply { manual } => self.apply(manual),
             Cmd::Revert(flags) => {
-                let n = flags.iter().filter(|f| self.revert(f).is_ok()).count();
+                let n = self.revert(&flags).iter().filter(|r| r.is_ok()).count();
                 if self.attached.is_some() && !flags.is_empty() {
                     self.say(
                         Level::Info,
@@ -345,7 +498,10 @@ impl Engine {
         self.children
             .retain_mut(|c| matches!(c.try_wait(), Ok(None)));
         if let Some(a) = &self.attached {
-            if alive(a.game.pid) {
+            // A readable byte proves it without asking the system for the
+            // process, which is slow on Windows.
+            let readable = a.process.read(a.registry.base, &mut [0]).is_ok();
+            if readable || alive(a.game.pid) {
                 if a.rescan_at.is_some_and(|at| Instant::now() >= at) {
                     self.rescan();
                 }
@@ -354,11 +510,14 @@ impl Engine {
             self.detached();
         }
         let runtimes = self.handle.lock().runtimes.clone();
-        let Some(game) = runtimes::find_game(&runtimes) else {
+        let Some(game) = self.finder.find(&runtimes) else {
             self.scan_failures = 0;
             self.opened = None;
             self.denied = None;
-            self.handle.lock().link = Link::Waiting;
+            let mut s = self.handle.lock();
+            if s.link != Link::Waiting {
+                s.link = Link::Waiting;
+            }
             return;
         };
         if self.denied == Some(game.pid) {
@@ -367,10 +526,11 @@ impl Engine {
         if let Err(e) = self.attach(&game) {
             self.scan_failures += 1;
             // Reading over and over slows the client down.
-            let wait = Duration::from_secs(1 << self.scan_failures.min(5));
-            self.next_monitor = Instant::now() + wait;
-            // The first attempts usually meet a client that still loads.
-            if self.scan_failures == 3 {
+            let wait = Duration::from_millis(50 << self.scan_failures.min(10));
+            self.next_monitor = Instant::now() + wait.min(Duration::from_secs(1));
+            // The first attempts usually meet a client that still loads; by
+            // now it had over five seconds.
+            if self.scan_failures == 8 {
                 self.say(Level::Warn, format!("Still trying to attach: {e}"));
             }
         }
@@ -378,13 +538,13 @@ impl Engine {
 
     fn detached(&mut self) {
         self.attached = None;
+        self.plan = None;
         self.scan_failures = 0;
         self.apply_at = None;
         let settings = {
             let mut s = self.handle.lock();
             s.link = Link::Waiting;
             s.registry = None;
-            s.held = 0;
             let in_file = s.store.settings.auto_apply && s.store.settings.flag_files;
             for f in &mut s.store.flags {
                 f.status = if in_file && f.enabled {
@@ -409,7 +569,14 @@ impl Engine {
                 None => return Ok(()),
             },
         };
-        let registry = match self.scan(&process) {
+        let scanned = self.scan(&process).and_then(|r| {
+            // Flags may have been added while the client filled them in.
+            if runtimes::is_young(game.pid) && settle(&process, &r) {
+                return self.scan(&process);
+            }
+            Ok(r)
+        });
+        let registry = match scanned {
             Ok(r) => Arc::new(r),
             Err(e) => {
                 // A lost helper cannot be used again.
@@ -429,6 +596,8 @@ impl Engine {
                 registry.build
             ),
         );
+        self.plan = None;
+        self.handle.state.held.store(0, Ordering::Relaxed);
         self.attached = Some(Attached {
             game: game.clone(),
             process,
@@ -553,47 +722,69 @@ impl Engine {
     fn record_defaults(&mut self) {
         let Some(a) = &self.attached else { return };
         let managed = runtimes::load_managed();
-        let ours = managed.get(&a.game.runtime);
-        let is_ours = |e: &Entry| {
-            a.originals.contains_key(&e.addr)
-                || ours.is_some_and(|m| m.keys().any(|n| bare(n) == bare(&e.name)))
-        };
-        let values: Vec<(String, String)> = a
+        let ours: HashSet<&str> = managed
+            .get(&a.game.runtime)
+            .into_iter()
+            .flat_map(|m| m.keys().map(|n| bare(n)))
+            .collect();
+        let entries: Vec<&Entry> = a
             .registry
             .entries
             .iter()
-            .filter(|e| !is_ours(e))
-            .filter_map(|e| Some((e.name.clone(), scan::read_value(&a.process, e).ok()?)))
+            .filter(|e| !a.originals.contains_key(&e.addr) && !ours.contains(bare(&e.name)))
+            .collect();
+        let mut cells = Cells::new(&entries);
+        cells.read(&a.process);
+        let values: Vec<(&Entry, String)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let cell = cells.get(i).filter(|c| e.owns(c))?;
+                Some((*e, scan::decode_value(&a.process, e.kind, cell)?))
+            })
             .collect();
         let mut s = self.handle.lock();
-        s.store.defaults.build = a.registry.build.clone();
-        s.store.defaults.values.extend(values);
+        let known = &s.store.defaults;
+        let same = |(e, v): &(&Entry, String)| known.values.get(&e.name) == Some(v);
+        if known.build == a.registry.build && values.iter().all(same) {
+            return;
+        }
+        let known = &mut s.store.defaults;
+        known.build = a.registry.build.clone();
+        known
+            .values
+            .extend(values.into_iter().map(|(e, v)| (e.name.clone(), v)));
         s.store.save_defaults();
     }
 
+    /// Writes the offsets to disk, which nothing has to wait for.
     fn save_dump(&self) {
         let Some(a) = &self.attached else { return };
         let keep = self.handle.lock().store.settings.offset_dump_keep;
-        let dir = dump_dir();
-        let path = dir.join(format!("{}.json", a.registry.build));
-        if keep > 0 {
-            let text = scan::export(&a.registry, "json");
-            if let Err(e) = write_atomic(&path, text.as_bytes()) {
-                self.say(Level::Bad, format!("Cannot save the dump: {e}"));
+        let (registry, handle) = (a.registry.clone(), self.handle.clone());
+        std::thread::spawn(move || {
+            let dir = dump_dir();
+            let path = dir.join(format!("{}.json", registry.build));
+            if keep > 0 {
+                let text = scan::export(&registry, "json");
+                if let Err(e) = write_atomic(&path, text.as_bytes()) {
+                    let text = format!("Cannot save the dump: {e}");
+                    handle.lock().say(Level::Bad, text);
+                }
             }
-        }
-        let mut dumps: Vec<_> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .collect();
-        dumps.sort();
-        dumps.reverse();
-        for (_, old) in dumps.iter().skip(keep) {
-            let _ = std::fs::remove_file(old);
-        }
+            let mut dumps: Vec<_> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+                .collect();
+            dumps.sort();
+            dumps.reverse();
+            for (_, old) in dumps.iter().skip(keep) {
+                let _ = std::fs::remove_file(old);
+            }
+        });
     }
 
     // ---- applying ---------------------------------------------------------
@@ -670,12 +861,13 @@ impl Engine {
         // Every Roblox update for Windows comes in a new folder.
         #[cfg(windows)]
         {
-            self.handle.lock().runtimes = runtimes::detect();
+            let found = Arc::new(runtimes::detect());
+            self.handle.lock().runtimes = found;
         }
         let runtimes = self.handle.lock().runtimes.clone();
         let mut managed = runtimes::load_managed();
         let mut ok = true;
-        for r in &runtimes {
+        for r in runtimes.iter() {
             let mut next = managed.clone();
             match r.write_flags(wanted, &mut next) {
                 Ok(_) => managed = next,
@@ -696,10 +888,12 @@ impl Engine {
         let wanted = self.wanted();
         let Some(a) = &mut self.attached else { return };
         a.armed = true;
-        let mut results = Vec::new();
-        for flag in &wanted {
-            results.push((flag.name.clone(), a.write(flag)));
-        }
+        let written = a.write(&wanted.iter().collect::<Vec<_>>());
+        let mut results: Vec<(&str, Written)> = wanted
+            .iter()
+            .map(|f| f.name.as_str())
+            .zip(written)
+            .collect();
         let changed = results.iter().filter(|(_, r)| r.wrote).count();
         let mut s = self.handle.lock();
         if !s.store.settings.flag_files {
@@ -717,19 +911,24 @@ impl Engine {
             count(Status::Unavailable),
             count(Status::Failed),
         );
-        for (name, r) in results {
+        let places = s.store.places(results.iter().map(|(name, _)| *name));
+        let mut learned = false;
+        for ((name, r), place) in results.into_iter().zip(places) {
             if let Some(e) = r.error {
                 s.say(Level::Bad, format!("{name}: {e}"));
             }
-            if let Some(i) = s.store.find(&name) {
+            if let Some(i) = place {
                 let flag = &mut s.store.flags[i];
                 flag.status = r.status;
-                if r.original.is_some() {
+                if r.original.is_some() && r.original != flag.original_value {
                     flag.original_value = r.original;
+                    learned = true;
                 }
             }
         }
-        s.store.save_flags();
+        if learned {
+            s.store.save_flags();
+        }
         if !wanted.is_empty() {
             s.say(
                 if failed == 0 {
@@ -746,99 +945,103 @@ impl Engine {
         }
     }
 
+    fn plan(&self, registry: &Registry) -> Plan {
+        // Taken first: a change meanwhile then leads to another plan.
+        let revision = self.handle.revision();
+        let settings = self.handle.lock().store.settings.clone();
+        let mode = if settings.killswitch_active {
+            Enforcement::Off
+        } else {
+            settings.enforcement_mode
+        };
+        let flags = if mode == Enforcement::Off {
+            vec![]
+        } else {
+            self.wanted()
+        };
+        let all = settings.enforce_all_flags;
+        let fast = |f: &Flag| f.kind != Type::String && (all || f.name.starts_with("DF"));
+        Plan {
+            revision,
+            mode,
+            interval: Duration::from_secs_f32(settings.watchdog_interval.clamp(0.5, 3600.0)),
+            all: Round::new(registry, &flags, |_| true),
+            fast: (mode == Enforcement::Turbo && !flags.iter().all(fast))
+                .then(|| Round::new(registry, &flags, fast)),
+            flags,
+        }
+    }
+
     /// Writes back whatever the client changed since the last round.
     fn enforce(&mut self) {
-        let (mode, interval, all, paused) = {
-            let s = self.handle.lock();
-            let x = &s.store.settings;
-            (
-                x.enforcement_mode,
-                x.watchdog_interval,
-                x.enforce_all_flags,
-                x.killswitch_active,
-            )
-        };
-        if paused || mode == Enforcement::Off || !self.attached.as_ref().is_some_and(|a| a.armed) {
+        let Some(registry) = self.attached.as_ref().filter(|a| a.armed) else {
             return;
+        };
+        let current = |p: &Plan| p.revision == self.handle.revision();
+        if !self.plan.as_ref().is_some_and(current) {
+            self.plan = Some(self.plan(&registry.registry));
         }
+        let (Some(plan), Some(a)) = (&mut self.plan, &mut self.attached) else {
+            return;
+        };
         let now = Instant::now();
         let full = now >= self.next_watchdog;
-        if full {
-            self.next_watchdog = now + Duration::from_secs_f32(interval.clamp(0.5, 3600.0));
-        } else if mode == Enforcement::Watchdog {
+        if plan.mode == Enforcement::Off || !full && plan.mode == Enforcement::Watchdog {
             return;
         }
-        let wanted = self.wanted();
-        let Some(a) = &mut self.attached else { return };
-        let mut held = 0;
-        let mut changed = Vec::new();
-        for flag in &wanted {
-            // Between full rounds: only what is cheap and safe to race.
-            let fast = flag.kind != Type::String && (all || flag.name.starts_with("DF"));
-            if !(full || fast) {
-                continue;
-            }
-            let r = a.write(flag);
-            if r.wrote {
-                held += 1;
-            }
-            if r.original.is_some() && r.original != flag.original_value {
-                changed.push((flag.name.clone(), r.original));
-            }
+        if full {
+            self.next_watchdog = now + plan.interval;
         }
-        if held == 0 {
+        let round = match &mut plan.fast {
+            Some(fast) if !full => fast,
+            _ => &mut plan.all,
+        };
+        let differing = round.differing(&a.process);
+        if differing.is_empty() {
+            self.round = now.elapsed();
+            return;
+        }
+        let flags: Vec<&Flag> = differing.iter().map(|i| &plan.flags[*i]).collect();
+        let written = a.write(&flags);
+        self.round = now.elapsed();
+        let held = written.iter().filter(|r| r.wrote).count() as u64;
+        self.handle.state.held.fetch_add(held, Ordering::Relaxed);
+        let changed: Vec<(&str, Option<String>)> = flags
+            .iter()
+            .zip(written)
+            .filter(|(f, r)| r.original.is_some() && r.original != f.original_value)
+            .map(|(f, r)| (f.name.as_str(), r.original))
+            .collect();
+        if changed.is_empty() {
             return;
         }
         let mut s = self.handle.lock();
-        s.held += held;
         for (name, original) in changed {
-            if let Some(i) = s.store.find(&name) {
+            if let Some(i) = s.store.find(name) {
                 s.store.flags[i].original_value = original;
             }
         }
         s.store.save_flags();
     }
 
-    fn revert(&mut self, flag: &Flag) -> Result<Option<String>, String> {
-        let original = self.handle.lock().store.original(flag);
-        let a = self.attached.as_mut().ok_or("no client is attached")?;
-        let entries: Vec<Entry> = a
-            .registry
-            .find(&flag.name, flag.kind)
-            .into_iter()
-            .cloned()
-            .collect();
-        if entries.is_empty() {
-            return Err("the client has no such native flag".into());
-        }
-        let mut now = None;
-        for e in &entries {
-            let raw = a.originals.remove(&e.addr);
-            let captured = raw
-                .as_ref()
-                .and_then(|r| scan::decode_value(&a.process, e.kind, r));
-            // Captured bytes equal to our value mean the flag file had set it
-            // before the client started; then only a remembered value helps.
-            let useful = captured
-                .as_ref()
-                .is_some_and(|c| !same_value(flag.kind, c, &flag.value));
-            match (raw, &original) {
-                (Some(raw), _) if useful => scan::restore(&a.process, e, &raw)?,
-                (_, Some(text)) => {
-                    if !scan::write_value(&a.process, e, text)? {
-                        return Err("its original is too long for live memory".into());
-                    }
-                }
-                _ => {
-                    return Err(
-                        "its original value is not known; \"Restart clean and dump\" records it"
-                            .into(),
-                    );
-                }
-            }
-            now = scan::read_value(&a.process, e).ok();
-        }
-        Ok(now)
+    /// Puts flags back in the client; one result per flag.
+    fn revert(&mut self, flags: &[Flag]) -> Vec<Result<(), String>> {
+        let Some(a) = &mut self.attached else {
+            return vec![Err("no client is attached".into()); flags.len()];
+        };
+        let known: Vec<Option<String>> = {
+            let s = self.handle.lock();
+            flags.iter().map(|f| s.store.original(f)).collect()
+        };
+        a.revert(flags, &known)
+    }
+
+    /// The flag's value in the client now.
+    fn read(&self, flag: &Flag) -> Result<String, String> {
+        let a = self.attached.as_ref().ok_or("no client is attached")?;
+        let entries = a.registry.find(&flag.name, flag.kind);
+        let entry = entries.last().ok_or("the client has no such native flag")?;
+        scan::read_value(&a.process, entry)
     }
 
     fn revert_to_original(&mut self, name: &str) {
@@ -847,10 +1050,10 @@ impl Engine {
             s.store.find(name).map(|i| s.store.flags[i].clone())
         };
         let Some(flag) = flag else { return };
-        match self.revert(&flag) {
+        let reverted = self.revert(std::slice::from_ref(&flag)).remove(0);
+        match reverted.and_then(|()| self.read(&flag)) {
             Ok(value) => {
                 let mut s = self.handle.lock();
-                let value = value.unwrap_or_default();
                 if let Some(i) = s.store.find(name) {
                     // The new value must hold, not the old one again.
                     s.store.flags[i].value = value.clone();
@@ -869,6 +1072,7 @@ impl Engine {
                 let mut s = self.handle.lock();
                 s.store.settings.killswitch_active = false;
                 let names = std::mem::take(&mut s.store.settings.killswitch_prev_enabled);
+                let names: HashSet<String> = names.into_iter().collect();
                 for f in &mut s.store.flags {
                     f.enabled |= names.contains(&f.name);
                 }
@@ -890,9 +1094,9 @@ impl Engine {
                 .collect()
         };
         let mut failed = Vec::new();
-        for f in &flags {
+        for (f, result) in flags.iter().zip(self.revert(&flags)) {
             // The rest never reached memory.
-            if let (Err(e), Status::Live) = (self.revert(f), f.status) {
+            if let (Err(e), Status::Live) = (result, f.status) {
                 failed.push(format!("{}: {e}", f.name));
             }
         }
@@ -967,8 +1171,8 @@ impl Engine {
                 s.say(Level::Info, format!("Hotkey {key}: {line}"));
             }
         }
-        for f in &off {
-            if let Err(e) = self.revert(f) {
+        for (f, result) in off.iter().zip(self.revert(&off)) {
+            if let Err(e) = result {
                 self.say(Level::Warn, format!("Not reverted: {}: {e}", f.name));
             }
         }
@@ -1008,7 +1212,7 @@ impl Engine {
             }
             let deadline = Instant::now() + Duration::from_secs(4);
             while alive(game.pid) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(5));
                 self.children
                     .retain_mut(|c| matches!(c.try_wait(), Ok(None)));
             }
@@ -1026,7 +1230,7 @@ impl Engine {
             let s = self.handle.lock();
             (s.runtimes.clone(), s.store.settings.fps_unlocker_enabled)
         };
-        for r in &runtimes {
+        for r in runtimes.iter() {
             if let Err(e) = r.set_fps_unlock(on) {
                 self.say(Level::Bad, format!("{}: {e}", r.name));
             }
@@ -1128,53 +1332,212 @@ struct Written {
 }
 
 impl Attached {
-    fn write(&mut self, flag: &Flag) -> Written {
-        let mut out = Written {
-            status: Status::Unavailable,
-            original: None,
-            wrote: false,
-            error: None,
-        };
-        let entries: Vec<Entry> = self
-            .registry
-            .find(&flag.name, flag.kind)
-            .into_iter()
-            .cloned()
-            .collect();
-        for e in &entries {
-            match self.write_entry(flag, e, &mut out) {
-                Ok(true) => out.status = Status::Live,
-                Ok(false) => out.status = Status::FileOnly,
-                Err(error) => {
-                    out.status = Status::Failed;
-                    out.error = Some(error);
-                    return out;
-                }
+    /// Writes flags that differ and reads them back; one result per flag.
+    fn write(&mut self, flags: &[&Flag]) -> Vec<Written> {
+        let registry = self.registry.clone();
+        let mut out: Vec<Written> = Vec::with_capacity(flags.len());
+        let mut targets: Vec<(usize, &Entry)> = Vec::with_capacity(flags.len());
+        for (i, flag) in flags.iter().enumerate() {
+            let entries = registry.find(&flag.name, flag.kind);
+            targets.extend(entries.into_iter().map(|e| (i, e)));
+            out.push(Written {
+                status: Status::Unavailable,
+                original: None,
+                wrote: false,
+                error: None,
+            });
+        }
+        let cells = self.cells(&targets);
+        let mut wrote: Vec<((usize, &Entry), Raw)> = Vec::new();
+        for (n, (i, e)) in targets.iter().enumerate() {
+            let out = &mut out[*i];
+            // One cell that fails decides for the flag.
+            if out.error.is_some() {
+                continue;
             }
+            match self.write_entry(flags[*i], e, cells.get(n), out) {
+                Ok((status, bytes)) => {
+                    out.status = status;
+                    wrote.extend(bytes.map(|b| ((*i, *e), b)));
+                }
+                Err(error) => out.fail(error),
+            }
+        }
+        for (i, error) in self.not_held(&wrote) {
+            out[i].fail(error);
         }
         out
     }
 
-    fn write_entry(&mut self, flag: &Flag, e: &Entry, out: &mut Written) -> Result<bool, String> {
+    fn cells(&self, targets: &[(usize, &Entry)]) -> Cells {
+        let entries: Vec<&Entry> = targets.iter().map(|(_, e)| *e).collect();
+        let mut cells = Cells::new(&entries);
+        cells.read(&self.process);
+        cells
+    }
+
+    /// Reads written cells back: which flags the client has overruled.
+    fn not_held(&self, wrote: &[((usize, &Entry), Raw)]) -> Vec<(usize, String)> {
+        let targets: Vec<(usize, &Entry)> = wrote.iter().map(|(target, _)| *target).collect();
+        let cells = self.cells(&targets);
+        let checks = wrote.iter().enumerate();
+        checks
+            .filter(|(n, (_, bytes))| !cells.get(*n).is_some_and(|c| c.starts_with(bytes)))
+            .map(|(_, ((i, e), _))| {
+                let error = format!("{}: the client changed it back at once", e.name);
+                (*i, error)
+            })
+            .collect()
+    }
+
+    /// The flag's status if its cell stays as it is now, and what was written.
+    fn write_entry(
+        &mut self,
+        flag: &Flag,
+        e: &Entry,
+        cell: Option<&[u8]>,
+        out: &mut Written,
+    ) -> Result<(Status, Option<Raw>), String> {
         if flag.value.len() > e.kind.max_text() {
-            return Ok(false);
+            return Ok((Status::FileOnly, None));
         }
-        let raw = scan::read_raw(&self.process, e)?;
-        let current = scan::decode_value(&self.process, e.kind, &raw);
-        let kind = e.kind.value_type();
-        if current
-            .as_ref()
-            .is_some_and(|c| same_value(kind, c, &flag.value))
-        {
-            self.originals.entry(e.addr).or_insert(raw);
-            return Ok(true);
+        let cell = owned(e, cell)?;
+        let Some(bytes) = scan::encode_value(e.kind, &flag.value)? else {
+            return Ok((Status::FileOnly, None));
+        };
+        let current = (!cell.starts_with(&bytes))
+            .then(|| scan::decode_value(&self.process, e.kind, cell))
+            .flatten();
+        let same = |c: &String| same_value(e.kind.value_type(), c, &flag.value);
+        if cell.starts_with(&bytes) || current.as_ref().is_some_and(same) {
+            self.originals.entry(e.addr).or_insert_with(|| cell.into());
+            return Ok((Status::Live, None));
         }
         // Not our value, so the client put it there: that is what a revert
         // has to bring back.
-        self.originals.insert(e.addr, raw);
+        self.originals.insert(e.addr, cell.into());
         out.original = current;
         out.wrote = true;
-        scan::write_value(&self.process, e, &flag.value)
+        self.process.write(e.addr, &bytes)?;
+        Ok((Status::Live, Some(bytes)))
+    }
+
+    /// Puts flags back. `known`: their values from earlier, where known.
+    fn revert(&mut self, flags: &[Flag], known: &[Option<String>]) -> Vec<Result<(), String>> {
+        let registry = self.registry.clone();
+        let mut out: Vec<Result<(), String>> = Vec::with_capacity(flags.len());
+        let mut targets: Vec<(usize, &Entry)> = Vec::with_capacity(flags.len());
+        for (i, flag) in flags.iter().enumerate() {
+            let entries = registry.find(&flag.name, flag.kind);
+            out.push(if entries.is_empty() {
+                Err("the client has no such native flag".into())
+            } else {
+                Ok(())
+            });
+            targets.extend(entries.into_iter().map(|e| (i, e)));
+        }
+        let cells = self.cells(&targets);
+        let mut wrote: Vec<((usize, &Entry), Raw)> = Vec::new();
+        for (n, (i, e)) in targets.iter().enumerate() {
+            if out[*i].is_err() {
+                continue;
+            }
+            match self.revert_entry(&flags[*i], e, cells.get(n), &known[*i]) {
+                Ok(bytes) => wrote.push(((*i, *e), bytes)),
+                Err(error) => out[*i] = Err(error),
+            }
+        }
+        for (i, error) in self.not_held(&wrote) {
+            out[i] = Err(error);
+        }
+        out
+    }
+
+    /// Writes what the cell held before and returns it.
+    fn revert_entry(
+        &mut self,
+        flag: &Flag,
+        e: &Entry,
+        cell: Option<&[u8]>,
+        known: &Option<String>,
+    ) -> Result<Raw, String> {
+        let raw = self.originals.remove(&e.addr);
+        // Captured bytes equal to our value mean the flag file had set it
+        // before the client started; then only a remembered value helps.
+        let useful = raw.filter(|raw| {
+            scan::decode_value(&self.process, e.kind, raw)
+                .is_some_and(|c| !same_value(flag.kind, &c, &flag.value))
+        });
+        let bytes = match (useful, known) {
+            (Some(mut raw), _) => {
+                raw.truncate(e.kind.value_len());
+                raw
+            }
+            (None, Some(text)) => scan::encode_value(e.kind, text)?
+                .ok_or("its original is too long for live memory")?,
+            (None, None) => {
+                return Err(
+                    "its original value is not known; \"Restart clean and dump\" records it".into(),
+                );
+            }
+        };
+        owned(e, cell)?;
+        self.process.write(e.addr, &bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl Written {
+    fn fail(&mut self, error: String) {
+        self.status = Status::Failed;
+        self.error = Some(error);
+    }
+}
+
+/// Waits until a client that just started has filled in its flags; whether it
+/// changed any meanwhile. Writing earlier would be for nothing, and the values
+/// would not yet be the client's own.
+fn settle(process: &Process, registry: &Registry) -> bool {
+    /// Pauses of up to 130 ms were seen before it loads its settings, which
+    /// changes thousands of flags, and of 22 ms from then on.
+    const QUIET: Duration = Duration::from_millis(250);
+    const QUIET_LOADED: Duration = Duration::from_millis(100);
+    const LOADED: usize = 1000;
+    const LONGEST: Duration = Duration::from_secs(2);
+    let entries: Vec<&Entry> = registry.entries.iter().collect();
+    let mut cells = Cells::new(&entries);
+    cells.read(process);
+    let mut last = cells.clone();
+    let start = Instant::now();
+    let (mut quiet, mut changed) = (start, 0);
+    let enough = |changed| {
+        if changed < LOADED {
+            QUIET
+        } else {
+            QUIET_LOADED
+        }
+    };
+    while quiet.elapsed() < enough(changed) && start.elapsed() < LONGEST {
+        std::thread::sleep(Duration::from_millis(10));
+        cells.read(process);
+        let differs = |i: &usize| cells.get(*i) != last.get(*i);
+        let new = (0..entries.len()).filter(differs).count();
+        if new > 0 {
+            last.clone_from(&cells);
+            quiet = Instant::now();
+            changed += new;
+        }
+    }
+    changed > 0
+}
+
+/// The bytes of a cell, if it could be read and still is the flag's.
+fn owned<'a>(e: &Entry, cell: Option<&'a [u8]>) -> Result<&'a [u8], String> {
+    let cell = cell.ok_or_else(|| format!("{}: unreadable", e.name))?;
+    if e.owns(cell) {
+        Ok(cell)
+    } else {
+        Err(e.moved())
     }
 }
 

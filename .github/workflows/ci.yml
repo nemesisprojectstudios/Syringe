@@ -9,7 +9,7 @@ permissions:
 
 env:
   # Cargo.toml expects Ramona in ../Ramona. Raise this together with Cargo.lock.
-  RAMONA_COMMIT: 79439cdf29b7d6faddbbcade2b92e6658c74050b
+  RAMONA_COMMIT: 5102b51708b336b6fbf46390645a00af918b86f1
   # Without this, the .exe needs the Visual C++ runtime installed.
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
 

@@ -9,6 +9,7 @@
 //! The method comes from Roblox-FFlag-Dumper by way of the original FastFlag
 //! Manager. Nothing here is tied to Windows, so the tests run everywhere.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use ramona::platform::{MemRegion, Process};
@@ -29,6 +30,8 @@ const DESCRIPTOR_SIZE: usize = 0x308;
 const MAX_NODES: usize = 1 << 18;
 const MAX_NAME: u64 = 200;
 const PAGE: usize = 0x1000;
+/// Pages kept while searching: 64 MB.
+const MAX_PAGES: usize = 1 << 14;
 
 /// Limits that Roblox rarely changes, as the original tool uses them.
 const KNOWN_VALUES: [(&str, i32); 8] = [
@@ -132,8 +135,34 @@ fn find(
             _ => spans.push((r.start, r.end)),
         }
     }
+    // Nodes, names and descriptors lie close together, and one call into the
+    // client costs more than a page: each page is read once.
+    let pages: RefCell<HashMap<u64, Option<Vec<u8>>>> = RefCell::default();
+    let read = |addr: u64, buf: &mut [u8]| {
+        let mut pages = pages.borrow_mut();
+        let mut done = 0;
+        while done < buf.len() {
+            let at = addr + done as u64;
+            let (page, from) = (at - at % PAGE as u64, at as usize % PAGE);
+            let len = (PAGE - from).min(buf.len() - done);
+            if pages.len() == MAX_PAGES {
+                pages.clear();
+            }
+            let bytes = pages.entry(page).or_insert_with(|| {
+                let mut bytes = vec![0; PAGE];
+                read(page, &mut bytes).then_some(bytes)
+            });
+            let Some(bytes) = bytes else {
+                // Only a part of the page may be there.
+                return read(addr, buf);
+            };
+            buf[done..done + len].copy_from_slice(&bytes[from..from + len]);
+            done += len;
+        }
+        true
+    };
     let memory = Memory {
-        read,
+        read: &read,
         spans,
         heap_listed: regions.iter().any(|r| r.name.is_empty()),
     };

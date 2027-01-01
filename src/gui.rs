@@ -1,23 +1,28 @@
 //! The window. Draws a copy of the shared state each frame and turns clicks
 //! into store edits and worker commands.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use eframe::egui::containers::menu::MenuButton;
+use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, ComboBox, CornerRadius, DragValue, FontId,
-    Frame, Id, Label, Layout, Margin, Panel, Pos2, Rect, Response, RichText, ScrollArea, Sense,
-    Stroke, TextEdit, Ui, Vec2, pos2, vec2,
+    Frame, Galley, Id, Label, Layout, Margin, Panel, Pos2, Rect, Response, RichText, ScrollArea,
+    Sense, Stroke, TextEdit, TextStyle, Ui, Vec2, pos2, vec2,
 };
 
 use crate::engine::{Capture, Cmd, Handle, Level, Link, dump_dir};
 use crate::flags::{self, Flag, Format, Status, Type, bare, infer_type};
+use crate::runtimes::Runtime;
 use crate::scan;
-use crate::store::{Enforcement, Merge, Preset, Settings, Sort, Theme, local_time};
+use crate::store::{Enforcement, Merge, Preset, Settings, Snapshot, Sort, Theme, local_time};
 
 struct Palette {
     dark: bool,
@@ -195,15 +200,37 @@ pub struct App {
     error: String,
     files_tx: Sender<FileJob>,
     files_rx: Receiver<FileJob>,
+    view: Option<Rc<View>>,
+    /// Places of the flags to list, for a state, a search and an order.
+    order: Cached<(u64, String, Sort), Vec<usize>>,
+    /// Places in `names`, for a build, a type and a search.
+    hits: Cached<(String, Option<Type>, String), Vec<usize>>,
+    /// The log as one text, for a state, a width and a pixel size.
+    log: Cached<(u64, f32, f32), Arc<Galley>>,
 }
 
-/// One frame's copy of what the pages show.
+/// The last result of some work, and what it was made from.
+type Cached<K, V> = Option<(K, Rc<V>)>;
+
+fn cached<K: PartialEq, V>(slot: &mut Cached<K, V>, key: K, make: impl FnOnce() -> V) -> Rc<V> {
+    match slot {
+        Some((k, v)) if *k == key => v.clone(),
+        _ => slot.insert((key, Rc::new(make()))).1.clone(),
+    }
+}
+
+/// A copy of what the pages show, made once per change of the shared state.
 struct View {
+    revision: u64,
+    /// The next ones are copied only for the page that needs them.
+    presets: OnceCell<Vec<Preset>>,
+    history: OnceCell<Vec<Snapshot>>,
+    /// Roblox version of each runtime.
+    versions: OnceCell<Vec<Option<String>>>,
     flags: Vec<Flag>,
     settings: Settings,
     link: Link,
     busy: Option<(String, f32)>,
-    held: u64,
     p: Palette,
 }
 
@@ -216,12 +243,16 @@ pub fn run(h: Handle) -> Result<(), String> {
             .with_title("Syringe"),
         ..Default::default()
     };
-    eframe::run_native("syringe", options, Box::new(|_| Ok(Box::new(App::new(h)))))
+    let app = |cc: &eframe::CreationContext| -> Box<dyn eframe::App> {
+        Box::new(App::new(h, cc.egui_ctx.clone()))
+    };
+    eframe::run_native("syringe", options, Box::new(|cc| Ok(app(cc))))
         .map_err(|e| format!("cannot open the window: {e}"))
 }
 
 impl App {
-    fn new(h: Handle) -> App {
+    fn new(h: Handle, ctx: egui::Context) -> App {
+        h.on_change(move || ctx.request_repaint());
         let (files_tx, files_rx) = channel();
         App {
             h,
@@ -240,7 +271,33 @@ impl App {
             error: String::new(),
             files_tx,
             files_rx,
+            view: None,
+            order: None,
+            hits: None,
+            log: None,
         }
+    }
+
+    fn view(&mut self) -> Rc<View> {
+        let s = self.h.lock();
+        // Read under the lock, so it belongs to what is copied.
+        let revision = self.h.revision();
+        if let Some(v) = self.view.as_ref().filter(|v| v.revision == revision) {
+            return v.clone();
+        }
+        let view = Rc::new(View {
+            revision,
+            presets: OnceCell::new(),
+            history: OnceCell::new(),
+            versions: OnceCell::new(),
+            flags: s.store.flags.clone(),
+            settings: s.store.settings.clone(),
+            link: s.link.clone(),
+            busy: s.busy.clone(),
+            p: palette(s.store.settings.theme),
+        });
+        self.view = Some(view.clone());
+        view
     }
 
     /// After an edit of the list: apply it if the user wants that.
@@ -329,7 +386,8 @@ impl App {
         save_as: Option<&str>,
         job: impl FnOnce(PathBuf) -> FileJob + Send + 'static,
     ) {
-        let (tx, save_as) = (self.files_tx.clone(), save_as.map(String::from));
+        let (tx, h) = (self.files_tx.clone(), self.h.clone());
+        let save_as = save_as.map(String::from);
         std::thread::spawn(move || {
             let dialog = rfd::FileDialog::new();
             let path = match save_as {
@@ -338,6 +396,7 @@ impl App {
             };
             if let Some(path) = path {
                 let _ = tx.send(job(path));
+                h.notify();
             }
         });
     }
@@ -360,6 +419,7 @@ impl App {
             Ok(out) if out.status.success() => {
                 let path = String::from_utf8_lossy(&out.stdout);
                 let _ = tx.send(job(PathBuf::from(path.trim_end_matches('\n'))));
+                h.notify();
             }
             Ok(_) => {} // cancelled
             Err(e) => h.lock().say(
@@ -392,8 +452,6 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.run_file_jobs();
-        // The worker changes state on its own; look at it a few times a second.
-        ctx.request_repaint_after(Duration::from_millis(200));
         let theme = self.h.lock().store.settings.theme;
         if self.theme != Some(theme) {
             self.theme = Some(theme);
@@ -418,7 +476,8 @@ impl eframe::App for App {
             && (r.build != self.names_build)
         {
             self.names = r.entries.iter().map(|e| e.name.clone()).collect();
-            self.names.sort_by_key(|n| bare(n).to_ascii_lowercase());
+            self.names
+                .sort_by_cached_key(|n| bare(n).to_ascii_lowercase());
             self.names.dedup();
             self.names_build = r.build.clone();
         }
@@ -431,17 +490,7 @@ impl eframe::App for App {
 
 impl App {
     fn draw(&mut self, ui: &mut Ui) {
-        let v = {
-            let s = self.h.lock();
-            View {
-                flags: s.store.flags.clone(),
-                settings: s.store.settings.clone(),
-                link: s.link.clone(),
-                busy: s.busy.clone(),
-                held: s.held,
-                p: palette(s.store.settings.theme),
-            }
-        };
+        let v = self.view();
         let bar = Frame::new()
             .fill(v.p.panel)
             .inner_margin(Margin::symmetric(14, 10));
@@ -580,7 +629,10 @@ impl App {
                 }
             };
             ui.label(RichText::new(text).color(color))
-                .on_hover_text(format!("{} client writes undone since attaching", v.held));
+                .on_hover_text(format!(
+                    "{} client writes undone since attaching",
+                    self.h.held()
+                ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let on = v.settings.killswitch_active;
                 let label = if on { "Restore flags" } else { "Kill switch" };
@@ -711,16 +763,23 @@ impl App {
             );
             return;
         }
-        let needle = self.search.to_ascii_lowercase();
-        let mut order: Vec<usize> = (0..v.flags.len())
-            .filter(|i| v.flags[*i].name.to_ascii_lowercase().contains(&needle))
-            .collect();
-        match v.settings.sort_mode {
-            Sort::Custom => {}
-            Sort::Name => order.sort_by_key(|i| bare(&v.flags[*i].name).to_ascii_lowercase()),
-            Sort::Type => order.sort_by_key(|i| v.flags[*i].kind.name()),
-            Sort::Status => order.sort_by_key(|i| v.flags[*i].status as u8),
-        }
+        let sort = v.settings.sort_mode;
+        let key = (v.revision, self.search.to_ascii_lowercase(), sort);
+        let needle = key.1.clone();
+        let order = cached(&mut self.order, key, || {
+            let mut order: Vec<usize> = (0..v.flags.len())
+                .filter(|i| v.flags[*i].name.to_ascii_lowercase().contains(&needle))
+                .collect();
+            match sort {
+                Sort::Custom => {}
+                Sort::Name => {
+                    order.sort_by_cached_key(|i| bare(&v.flags[*i].name).to_ascii_lowercase());
+                }
+                Sort::Type => order.sort_by_key(|i| v.flags[*i].kind.name()),
+                Sort::Status => order.sort_by_key(|i| v.flags[*i].status as u8),
+            }
+            order
+        });
         ScrollArea::vertical()
             .auto_shrink(false)
             .show_rows(ui, 28.0, order.len(), |ui, range| {
@@ -913,11 +972,10 @@ impl App {
             return;
         }
         {
+            let names: HashSet<&str> = gone.iter().map(|g| g.name.as_str()).collect();
             let mut s = self.h.lock();
             s.store.snapshot(action);
-            s.store
-                .flags
-                .retain(|f| !gone.iter().any(|g| g.name == f.name));
+            s.store.flags.retain(|f| !names.contains(f.name.as_str()));
             s.store.save_flags();
             s.say(Level::Info, format!("Removed {} flags", gone.len()));
         }
@@ -1029,39 +1087,39 @@ impl App {
         });
         ui.separator();
         let needle = self.catalog_search.to_ascii_lowercase();
-        let hits: Vec<&String> = self
-            .names
-            .iter()
-            .filter(|n| {
-                self.catalog_type.is_none_or(|t| infer_type(n, "") == t)
+        let (kind, names) = (self.catalog_type, &self.names);
+        let key = (self.names_build.clone(), kind, needle.clone());
+        let hits = cached(&mut self.hits, key, || {
+            let hit = |n: &String| {
+                kind.is_none_or(|t| infer_type(n, "") == t)
                     && n.to_ascii_lowercase().contains(&needle)
-            })
-            .collect();
+            };
+            (0..names.len()).filter(|i| hit(&names[*i])).collect()
+        });
         if hits.is_empty() {
             dim(ui, &v.p, "No flag matches this search.");
         }
-        let mine: HashSet<&str> = v.flags.iter().map(|f| bare(&f.name)).collect();
         let s = self.h.lock();
         let defaults = &s.store.defaults.values;
         ScrollArea::vertical()
             .auto_shrink(false)
             .show_rows(ui, 22.0, hits.len(), |ui, range| {
-                for name in &hits[range] {
+                for name in hits[range].iter().map(|i| &self.names[*i]) {
                     ui.horizontal(|ui| {
-                        let owned = mine.contains(bare(name));
-                        let mut on = owned || self.picked.contains(*name);
+                        let owned = s.store.find(name).is_some();
+                        let mut on = owned || self.picked.contains(name);
                         if ui
                             .add_enabled(!owned, egui::Checkbox::new(&mut on, mono(name)))
                             .on_disabled_hover_text("Already in your list")
                             .clicked()
                         {
                             if on {
-                                self.picked.insert((*name).clone());
+                                self.picked.insert(name.clone());
                             } else {
-                                self.picked.remove(*name);
+                                self.picked.remove(name);
                             }
                         }
-                        if let Some(value) = defaults.get(*name) {
+                        if let Some(value) = defaults.get(name) {
                             let short: String = value.chars().take(60).collect();
                             ui.label(mono(&short).color(v.p.dim));
                         }
@@ -1100,7 +1158,9 @@ impl App {
     // ---- presets ----------------------------------------------------------
 
     fn presets_page(&mut self, ui: &mut Ui, v: &View) {
-        let presets = self.h.lock().store.presets.clone();
+        let presets = v
+            .presets
+            .get_or_init(|| self.h.lock().store.presets.clone());
         ui.horizontal(|ui| {
             heading(ui, "Presets");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1288,7 +1348,11 @@ impl App {
                 dim(ui, &v.p, "No client attached.");
             }
             Some(r) => {
-                let count = |k| r.entries.iter().filter(|e| e.kind == k).count();
+                let mut counts = [0; scan::Kind::MsvcString as usize + 1];
+                for e in &r.entries {
+                    counts[e.kind as usize] += 1;
+                }
+                let count = |k: scan::Kind| counts[k as usize];
                 ui.label(format!(
                     "{} flags: {} bool, {} int, {} string, {} log",
                     r.entries.len(),
@@ -1387,7 +1451,10 @@ impl App {
             "Launch starts the selected one. Its flag file is used only if Settings says so.",
         );
         ui.add_space(6.0);
-        for r in &runtimes {
+        let versions = v
+            .versions
+            .get_or_init(|| runtimes.iter().map(Runtime::roblox_version).collect());
+        for (r, version) in runtimes.iter().zip(versions) {
             Frame::new()
                 .fill(v.p.panel)
                 .corner_radius(4)
@@ -1403,7 +1470,6 @@ impl App {
                         s.store.settings.runtime = r.id.clone();
                         s.store.save_settings();
                     }
-                    let version = r.roblox_version();
                     dim(
                         ui,
                         &v.p,
@@ -1481,7 +1547,7 @@ impl App {
             ui.radio_value(
                 &mut n.enforcement_mode,
                 Enforcement::Turbo,
-                "Turbo: check 20 times a second",
+                "Turbo: check without a break, up to 1000 times a second",
             );
             ui.radio_value(
                 &mut n.enforcement_mode,
@@ -1610,22 +1676,38 @@ impl App {
             });
         });
         ui.separator();
+        // Room for the scroll bar.
+        let width = ui.available_width() - 16.0;
+        // One text for all lines: laid out once, and only visible rows are drawn.
+        let key = (v.revision, width, ui.ctx().pixels_per_point());
+        let text = cached(&mut self.log, key, || {
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = width;
+            let format = |font, color| TextFormat {
+                line_height: Some(18.0),
+                ..TextFormat::simple(font, color)
+            };
+            for line in &s.log {
+                let color = match line.level {
+                    Level::Info => v.p.text,
+                    Level::Good => v.p.good,
+                    Level::Warn => v.p.warn,
+                    Level::Bad => v.p.bad,
+                };
+                let time = local_time(line.time) + "  ";
+                job.append(&time, 0.0, format(FontId::monospace(12.5), v.p.dim));
+                let font = TextStyle::Body.resolve(ui.style());
+                job.append(&line.text, 0.0, format(font.clone(), color));
+                job.append("\n", 0.0, format(font, color));
+            }
+            ui.painter().layout_job(job)
+        });
+        drop(s);
         ScrollArea::vertical()
             .auto_shrink(false)
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for line in &s.log {
-                    let color = match line.level {
-                        Level::Info => v.p.text,
-                        Level::Good => v.p.good,
-                        Level::Warn => v.p.warn,
-                        Level::Bad => v.p.bad,
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(mono(&local_time(line.time)).color(v.p.dim));
-                        ui.add(Label::new(RichText::new(&line.text).color(color)).selectable(true));
-                    });
-                }
+                ui.add(Label::new(Arc::clone(&text)).selectable(true));
             });
     }
 
@@ -1713,7 +1795,7 @@ impl App {
                         Some("Merge")
                     }
                     Dialog::History => {
-                        self.history_list(ui, &v.p, &mut done);
+                        self.history_list(ui, v, &mut done);
                         None
                     }
                     Dialog::Confirm { question, .. } => {
@@ -1824,34 +1906,29 @@ impl App {
         Ok(())
     }
 
-    fn history_list(&mut self, ui: &mut Ui, p: &Palette, done: &mut Option<bool>) {
-        let history = self.h.lock().store.history.clone();
+    fn history_list(&mut self, ui: &mut Ui, v: &View, done: &mut Option<bool>) {
+        let p = &v.p;
+        let history = v
+            .history
+            .get_or_init(|| self.h.lock().store.history.clone());
         if history.is_empty() {
             dim(ui, p, "Nothing to undo yet.");
             return;
         }
+        // The ages shown grow without any event.
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
         ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            for snap in &history {
+            for snap in history {
                 ui.horizontal(|ui| {
                     if ui.button("Restore").clicked() {
                         let outgoing = {
                             let mut s = self.h.lock();
                             s.store.snapshot("Before restoring");
-                            let new = snap.flags.clone();
-                            std::mem::replace(&mut s.store.flags, new)
+                            let old = std::mem::replace(&mut s.store.flags, snap.flags.clone());
+                            s.store.save_flags();
+                            s.store.not_enabled(old)
                         };
-                        let kept = |f: &Flag| {
-                            snap.flags
-                                .iter()
-                                .any(|n| n.enabled && bare(&n.name) == bare(&f.name))
-                        };
-                        self.h.lock().store.save_flags();
-                        self.h.send(Cmd::Revert(
-                            outgoing
-                                .into_iter()
-                                .filter(|f| f.enabled && !kept(f))
-                                .collect(),
-                        ));
+                        self.h.send(Cmd::Revert(outgoing));
                         self.edits.clear();
                         self.changed();
                         *done = Some(false);
@@ -1942,9 +2019,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             // The engine never runs, so nothing outside `dir` is touched.
             let (h, engine) = Engine::new(Store::open(dir), vec![]);
+            let ctx = egui::Context::default();
             let mut s = Screen {
-                app: App::new(h),
-                ctx: egui::Context::default(),
+                app: App::new(h, ctx.clone()),
+                ctx,
                 texts: vec![],
                 _engine: engine,
             };
@@ -2123,6 +2201,19 @@ mod tests {
             s.click(page);
             assert!(s.texts.iter().filter(|(t, _)| t == page).count() == 2);
         }
+        // Showing a page is no change, or the window would redraw forever.
+        for page in ["Flags", "Catalog", "Presets", "Dumper", "Runtimes", "Log"] {
+            s.click(page);
+            let before = s.app.h.revision();
+            s.settle();
+            assert_eq!(s.app.h.revision(), before, "{page}");
+        }
+        // A change by another thread does redraw it.
+        assert!(!s.ctx.has_requested_repaint());
+        let h = s.app.h.clone();
+        let other = std::thread::spawn(move || h.lock().say(Level::Info, "news"));
+        other.join().unwrap();
+        assert!(s.ctx.has_requested_repaint());
         s.click("Settings");
         s.click("Saline");
         assert_eq!(s.app.h.lock().store.settings.theme, Theme::Saline);

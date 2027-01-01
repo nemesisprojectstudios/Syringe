@@ -15,8 +15,11 @@
 //! and no per-build offsets are needed.
 
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ramona::platform::Process;
+use ramona::platform::{MemRegion, Process};
 
 use crate::flags::{Type, bare, parse_bool, split_name};
 use crate::runtimes::client_memory;
@@ -56,7 +59,7 @@ impl Kind {
     }
 
     /// Bytes the value itself takes.
-    pub(crate) fn value_len(self) -> usize {
+    pub fn value_len(self) -> usize {
         match self {
             Kind::Bool | Kind::Log => 1,
             Kind::Int | Kind::Float => 4,
@@ -104,11 +107,19 @@ impl Entry {
     }
 }
 
+/// An entry and the hash of its bare name.
+type Hashed = (u64, Entry);
+
+/// Ends a chain in the index.
+const NONE: u32 = u32::MAX;
+
 #[derive(Clone, Debug, Default)]
 pub struct Registry {
     pub entries: Vec<Entry>,
-    /// Bare name -> indices, because a DF and an F flag may share one.
-    index: HashMap<String, Vec<usize>>,
+    /// Hash of a bare name -> its first entry, and per entry the next one with
+    /// that hash, because a DF and an F flag may share a name.
+    first: HashMap<u64, u32>,
+    next: Vec<u32>,
     pub base: u64,
     /// GNU build id of the client library, or the Windows version folder.
     pub build: String,
@@ -121,44 +132,139 @@ const SCOPE_SYNCED: u32 = 4;
 /// A client has about 14,000 flags; far fewer means the scan went wrong.
 pub(crate) const MIN_FLAGS: usize = 1000;
 
+type Read<'a> = Box<dyn Fn(u64, &mut [u8]) -> bool + Sync + 'a>;
+
+/// Bytes of the client that are fetched together when one of them is needed.
+const CHUNK: usize = 16 << 10;
+/// Bytes that one thread searches at a time; fits the processor's cache.
+const STRIDE: usize = 64 << 10;
+/// What both repeat of their successor: no name, row or cell is longer.
+const OVERLAP: usize = 256;
+const MAX_NAME: u64 = 200;
+
 struct Block {
     start: u64,
+    end: u64,
     writable: bool,
     code: bool,
-    data: Vec<u8>,
+    /// Empty where the client's memory cannot be read.
+    chunks: Vec<OnceLock<Vec<u8>>>,
 }
 
-struct Image {
+impl Block {
+    fn new(region: &MemRegion) -> Block {
+        let chunks = ((region.end - region.start) as usize).div_ceil(CHUNK);
+        Block {
+            start: region.start,
+            end: region.end,
+            writable: region.perms.as_bytes().get(1) == Some(&b'w'),
+            code: region.perms.contains('x'),
+            chunks: (0..chunks).map(|_| OnceLock::new()).collect(),
+        }
+    }
+}
+
+/// The client library. Most of it is never needed, so nothing is read before
+/// somebody looks at it.
+struct Image<'a> {
     blocks: Vec<Block>,
+    read: Read<'a>,
 }
 
-impl Image {
-    fn at(&self, addr: u64) -> Option<(&Block, usize)> {
+impl Image<'_> {
+    fn block(&self, addr: u64) -> Option<&Block> {
         let i = self.blocks.partition_point(|b| b.start <= addr);
-        let block = self.blocks.get(i.checked_sub(1)?)?;
-        let offset = (addr - block.start) as usize;
-        (offset < block.data.len()).then_some((block, offset))
+        self.blocks.get(i.checked_sub(1)?).filter(|b| addr < b.end)
     }
 
-    fn bytes(&self, addr: u64, len: usize) -> Option<&[u8]> {
-        let (block, offset) = self.at(addr)?;
-        block.data.get(offset..offset.checked_add(len)?)
+    /// The block of an address, and the bytes from there on: at least
+    /// `OVERLAP`, unless the block ends.
+    fn at(&self, addr: u64) -> Option<(&Block, &[u8])> {
+        let block = self.block(addr)?;
+        let offset = (addr - block.start) as usize;
+        let chunk = block.chunks.get(offset / CHUNK)?.get_or_init(|| {
+            let start = block.start + (offset / CHUNK * CHUNK) as u64;
+            let mut data = vec![0; (CHUNK + OVERLAP).min((block.end - start) as usize)];
+            if !(self.read)(start, &mut data) {
+                data.clear();
+            }
+            data
+        });
+        Some((block, chunk.get(offset % CHUNK..)?))
     }
 
     fn u64(&self, addr: u64) -> Option<u64> {
-        self.bytes(addr, 8).map(read_u64)
+        self.at(addr)?.1.get(..8).map(read_u64)
     }
 
     /// A flag name: identifier characters, zero-terminated.
     fn name(&self, addr: u64) -> Option<&str> {
-        let (block, offset) = self.at(addr)?;
-        let rest = &block.data[offset..];
-        let len = rest.iter().take(200).position(|b| *b == 0)?;
+        let (_, rest) = self.at(addr)?;
         let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
-        if len < 3 || !rest[..len].iter().all(ident) {
+        let len = rest
+            .iter()
+            .take(MAX_NAME as usize)
+            .position(|b| !ident(b))?;
+        if len < 3 || rest[len] != 0 {
             return None;
         }
         std::str::from_utf8(&rest[..len]).ok()
+    }
+
+    /// Runs `find` over the blocks that are code, or over those that are not,
+    /// and keeps the rows that describe a flag, by address. `find` gets the
+    /// address of some bytes, and the bytes.
+    fn search(
+        &self,
+        code: bool,
+        find: impl Fn(&Image, u64, &[u8], &mut Vec<Row>) + Sync,
+    ) -> Vec<Hashed> {
+        let strides: Vec<(u64, u64)> = self
+            .blocks
+            .iter()
+            .filter(|b| b.code == code)
+            .flat_map(|b| (b.start..b.end).step_by(STRIDE).map(|at| (at, b.end)))
+            .collect();
+        // One place per stride keeps the client's order without sorting.
+        let found: Vec<OnceLock<Vec<Hashed>>> = strides.iter().map(|_| OnceLock::new()).collect();
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut rows = Vec::new();
+            let mut buf = vec![0; STRIDE + OVERLAP];
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((at, end)) = strides.get(i) else {
+                    return;
+                };
+                let len = buf.len().min((end - at) as usize);
+                let bytes = &mut buf[..len];
+                // Pages can vanish or be unreadable device memory; the count
+                // of flags found decides whether enough was readable.
+                if !(self.read)(*at, bytes) {
+                    continue;
+                }
+                find(self, *at, bytes, &mut rows);
+                let entries = rows
+                    .drain(..)
+                    .filter(|r| r.at < at + STRIDE as u64)
+                    .filter_map(|r| entry(self, &r))
+                    .map(|e| (hash(bare(&e.name)), e));
+                let _ = found[i].set(entries.collect());
+            }
+        };
+        // More threads than this only wait for the memory.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                s.spawn(work);
+            }
+            work();
+        });
+        found
+            .into_iter()
+            .filter_map(OnceLock::into_inner)
+            .flatten()
+            .collect()
     }
 }
 
@@ -172,25 +278,10 @@ pub(crate) fn read_u32(b: &[u8]) -> u32 {
 
 /// Reads the client image and lists its flags. `progress` gets 0.0..=1.0.
 pub fn scan(process: &Process, progress: &mut dyn FnMut(f32)) -> Result<Registry, String> {
-    let regions = client_memory(process)?;
-    let total: u64 = regions.iter().map(|r| r.end - r.start).sum();
-    let mut image = Image { blocks: Vec::new() };
-    let mut done = 0;
-    for r in &regions {
-        let mut data = vec![0u8; (r.end - r.start) as usize];
-        // Pages can vanish or be unreadable device memory; the count of
-        // flags found decides whether enough was readable.
-        if process.read(r.start, &mut data).is_ok() {
-            image.blocks.push(Block {
-                start: r.start,
-                writable: r.perms.as_bytes().get(1) == Some(&b'w'),
-                code: r.perms.contains('x'),
-                data,
-            });
-        }
-        done += r.end - r.start;
-        progress(0.8 * done as f32 / total.max(1) as f32);
-    }
+    let image = Image {
+        blocks: client_memory(process)?.iter().map(Block::new).collect(),
+        read: Box::new(|addr, buf| process.read(addr, buf).is_ok()),
+    };
     let registry = decode(&image);
     progress(1.0);
     if registry.entries.len() < MIN_FLAGS {
@@ -204,28 +295,41 @@ pub fn scan(process: &Process, progress: &mut dyn FnMut(f32)) -> Result<Registry
 }
 
 struct Row {
+    /// Where the client keeps the row.
+    at: u64,
     name: u64,
     cell: u64,
-    kind: Option<Kind>,
+    kind: Kind,
     scope: u32,
 }
 
-fn table_rows(block: &Block, out: &mut Vec<Row>) {
-    for row in block.data.windows(32).step_by(8) {
-        let tag = read_u64(&row[24..]);
-        let (scope, kind) = (tag as u32, (tag >> 32) as u32);
-        let kind = match (kind, scope) {
+fn table_rows(at: u64, bytes: &[u8], out: &mut Vec<Row>) {
+    let words = bytes.as_chunks::<8>().0;
+    for (i, tag) in words.iter().enumerate().skip(3) {
+        let tag = u64::from_le_bytes(*tag);
+        // Nearly every word ends here: no bit outside a kind and a scope.
+        if tag & !0x7_0000_0007 != 0 || tag as u32 == 0 {
+            continue;
+        }
+        let scope = tag as u32;
+        let kind = match ((tag >> 32) as u32, scope) {
             (0, SCOPE_FAST | SCOPE_DYNAMIC) | (1, SCOPE_SYNCED) => Kind::Bool,
             (2, _) => Kind::Int,
             (3, _) => Kind::String,
             (4, _) => Kind::Log,
             _ => continue,
         };
-        if matches!(scope, SCOPE_FAST | SCOPE_DYNAMIC | SCOPE_SYNCED) {
+        // The length of the name. Without this look, chance hits would have
+        // pieces read all over the client.
+        let length = u64::from_le_bytes(words[i - 2]);
+        if matches!(scope, SCOPE_FAST | SCOPE_DYNAMIC | SCOPE_SYNCED)
+            && (3..=MAX_NAME).contains(&length)
+        {
             out.push(Row {
-                name: read_u64(row),
-                cell: read_u64(&row[16..]),
-                kind: Some(kind),
+                at: at + (i as u64 - 3) * 8,
+                name: u64::from_le_bytes(words[i - 3]),
+                cell: u64::from_le_bytes(words[i - 1]),
+                kind,
                 scope,
             });
         }
@@ -234,9 +338,10 @@ fn table_rows(block: &Block, out: &mut Vec<Row>) {
 
 /// mov rdi,[registry]; lea|mov rsi,name; lea rdx,cell; mov ecx,scope;
 /// mov r8d,kind; jmp register
-fn thunk_rows(image: &Image, block: &Block, out: &mut Vec<Row>) {
-    for (i, w) in block.data.windows(33).enumerate() {
-        if w[..3] != [0x48, 0x8b, 0x3d]
+fn thunk_rows(image: &Image, start: u64, bytes: &[u8], out: &mut Vec<Row>) {
+    for (i, w) in bytes.array_windows::<33>().enumerate() {
+        if w[0] != 0x48
+            || w[1..3] != [0x8b, 0x3d]
             || w[7] != 0x48
             || w[9] != 0x35
             || w[14..17] != [0x48, 0x8d, 0x15]
@@ -246,7 +351,7 @@ fn thunk_rows(image: &Image, block: &Block, out: &mut Vec<Row>) {
         {
             continue;
         }
-        let at = block.start + i as u64;
+        let at = start + i as u64;
         let relative = |next: u64, bytes: &[u8]| {
             (at + next).wrapping_add_signed(i64::from(read_u32(bytes) as i32))
         };
@@ -256,65 +361,55 @@ fn thunk_rows(image: &Image, block: &Block, out: &mut Vec<Row>) {
             0x8b => image.u64(operand),
             _ => None,
         };
-        let Some(name) = name else { continue };
+        let kind = match read_u32(&w[28..]) {
+            1 => Some(Kind::Log),
+            2 => Some(Kind::String),
+            3 => Some(Kind::Int),
+            4 => Some(Kind::Bool),
+            _ => None,
+        };
+        let (Some(name), Some(kind)) = (name, kind) else {
+            continue;
+        };
         out.push(Row {
+            at,
             name,
             cell: relative(21, &w[17..]),
-            kind: match read_u32(&w[28..]) {
-                1 => Some(Kind::Log),
-                2 => Some(Kind::String),
-                3 => Some(Kind::Int),
-                4 => Some(Kind::Bool),
-                _ => None,
-            },
+            kind,
             scope: read_u32(&w[22..]),
         });
     }
 }
 
 fn decode(image: &Image) -> Registry {
-    let mut rows = Vec::new();
-    for block in image.blocks.iter().filter(|b| b.code) {
-        thunk_rows(image, block, &mut rows);
-    }
-    if rows.len() < MIN_FLAGS {
-        rows.clear();
-        // Sober write-protects the part that holds the table.
-        for block in image.blocks.iter().filter(|b| !b.code) {
-            table_rows(block, &mut rows);
+    // Sober write-protects the part that holds the table.
+    let mut entries = image.search(false, |_, at, bytes, out| table_rows(at, bytes, out));
+    if entries.len() < MIN_FLAGS {
+        // An older build: its functions are spread over all of the code.
+        let registered = image.search(true, thunk_rows);
+        if registered.len() > entries.len() {
+            entries = registered;
         }
     }
-    let mut registry = Registry {
-        base: image.blocks.first().map_or(0, |b| b.start),
-        build: build_id(image),
-        ..Default::default()
-    };
-    let mut seen = std::collections::HashSet::new();
-    for row in rows {
-        let Some(kind) = row.kind else { continue };
-        let Some(entry) = entry(image, &row, kind) else {
-            continue;
-        };
-        if seen.insert((entry.name.clone(), entry.addr)) {
-            registry.push(entry);
-        }
-    }
-    registry
+    let base = image.blocks.first().map_or(0, |b| b.start);
+    Registry::index(base, build_id(image), entries)
 }
 
-fn entry(image: &Image, row: &Row, kind: Kind) -> Option<Entry> {
-    let name = image.name(row.name)?;
-    let (block, _) = image.at(row.cell)?;
-    if !block.writable || block.code {
+fn entry(image: &Image, row: &Row) -> Option<Entry> {
+    let kind = row.kind;
+    // Most chance hits end here, before anything is read for them.
+    let block = image.block(row.cell)?;
+    if !block.writable || block.code || image.block(row.name).is_none() {
         return None;
     }
-    let cell = image.bytes(row.cell, kind.cell_size())?;
+    let cell = image.at(row.cell)?.1.get(..kind.cell_size())?;
+    let name = image.name(row.name)?;
     // Synced booleans and strings carry no name of their own.
     let named = kind != Kind::String && row.scope != SCOPE_SYNCED;
     if named {
         let own = read_u64(&cell[8..]);
         let len_ok = kind == Kind::Log || read_u64(&cell[16..]) == name.len() as u64;
-        if !len_ok || image.name(own) != Some(name) {
+        if !len_ok || own != row.name && image.name(own) != Some(name) {
             return None;
         }
     } else if kind == Kind::String && !plausible_string(cell) || kind == Kind::Bool && cell[0] > 1 {
@@ -327,7 +422,7 @@ fn entry(image: &Image, row: &Row, kind: Kind) -> Option<Entry> {
         _ => return None,
     };
     Some(Entry {
-        name: format!("{scope}{}{name}", kind.prefix()),
+        name: [scope, kind.prefix(), name].concat(),
         kind,
         addr: row.cell,
         name_ptr: named.then(|| read_u64(&cell[8..])),
@@ -372,7 +467,10 @@ fn build_id(image: &Image) -> String {
     // ELF note header: name size 4, id size 20, type 3, "GNU".
     const NOTE: &[u8] = b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0";
     for block in &image.blocks {
-        let head = &block.data[..block.data.len().min(4096)];
+        let Some((_, head)) = image.at(block.start) else {
+            continue;
+        };
+        let head = &head[..head.len().min(4096)];
         if !head.starts_with(b"\x7fELF") {
             continue;
         }
@@ -385,37 +483,61 @@ fn build_id(image: &Image) -> String {
     "unknown".into()
 }
 
+/// FNV-1a. Names that collide are told apart when they are looked up.
+fn hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
 impl Registry {
     pub(crate) fn new(base: u64, build: String, entries: Vec<Entry>) -> Registry {
-        let mut registry = Registry {
-            base,
-            build,
-            ..Default::default()
-        };
-        for entry in entries {
-            registry.push(entry);
-        }
-        registry
+        let hashed = entries.into_iter().map(|e| (hash(bare(&e.name)), e));
+        Registry::index(base, build, hashed.collect())
     }
 
-    fn push(&mut self, entry: Entry) {
-        self.index
-            .entry(bare(&entry.name).to_string())
-            .or_default()
-            .push(self.entries.len());
-        self.entries.push(entry);
+    /// Of a flag that the client registers twice, only the first entry stays.
+    fn index(base: u64, build: String, entries: Vec<Hashed>) -> Registry {
+        let mut registry = Registry {
+            entries: Vec::with_capacity(entries.len()),
+            first: HashMap::with_capacity(entries.len()),
+            next: Vec::with_capacity(entries.len()),
+            base,
+            build,
+        };
+        'entries: for (hash, entry) in entries {
+            let new = registry.entries.len() as u32;
+            let mut at = *registry.first.entry(hash).or_insert(new);
+            while at != new {
+                let other = &registry.entries[at as usize];
+                if other.addr == entry.addr && other.name == entry.name {
+                    continue 'entries;
+                }
+                let next = &mut registry.next[at as usize];
+                if *next == NONE {
+                    *next = new;
+                }
+                at = *next;
+            }
+            registry.entries.push(entry);
+            registry.next.push(NONE);
+        }
+        registry
     }
 
     /// The cells a user's flag name means: exact matches, else every flag of
     /// that bare name and type, because Roblox moves flags between prefixes.
     pub fn find(&self, name: &str, kind: Type) -> Vec<&Entry> {
-        let all: Vec<&Entry> = self
-            .index
-            .get(bare(name))
-            .into_iter()
-            .flatten()
-            .map(|i| &self.entries[*i])
-            .collect();
+        let bare_name = bare(name);
+        let mut all: Vec<&Entry> = Vec::new();
+        let mut at = self.first.get(&hash(bare_name)).copied().unwrap_or(NONE);
+        while at != NONE {
+            let entry = &self.entries[at as usize];
+            if bare(&entry.name) == bare_name {
+                all.push(entry);
+            }
+            at = self.next[at as usize];
+        }
         let exact: Vec<&Entry> = all.iter().copied().filter(|e| e.name == name).collect();
         if !exact.is_empty() {
             return exact;
@@ -432,24 +554,154 @@ impl Registry {
 /// Raw bytes of a cell, kept to put a flag back exactly.
 pub type Raw = Vec<u8>;
 
+/// The cells of several flags, read with few system calls: one costs as much
+/// as copying a page.
+#[derive(Clone)]
+pub struct Cells {
+    /// Address and place in `bytes` of what is read in one go.
+    spans: Vec<(u64, Range<usize>)>,
+    /// Per cell, in the order given: its span and place in `bytes`.
+    places: Vec<(usize, Range<usize>)>,
+    readable: Vec<bool>,
+    bytes: Vec<u8>,
+    /// Whether one system call for all has worked so far.
+    together: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_together(_: u32, _: &[(u64, Range<usize>)], _: &mut [u8]) -> bool {
+    false
+}
+
+/// Reads all spans, which lie one after the other in `bytes`; false unless
+/// every byte was read.
+#[cfg(target_os = "linux")]
+fn read_together(pid: u32, spans: &[(u64, Range<usize>)], bytes: &mut [u8]) -> bool {
+    /// The kernel's struct iovec and its limit per call.
+    #[repr(C)]
+    struct IoVec {
+        base: u64,
+        len: usize,
+    }
+    const MOST: usize = 1024;
+    unsafe extern "C" {
+        fn process_vm_readv(
+            pid: i32,
+            local: *const IoVec,
+            local_count: std::ffi::c_ulong,
+            remote: *const IoVec,
+            remote_count: std::ffi::c_ulong,
+            flags: std::ffi::c_ulong,
+        ) -> isize;
+    }
+    spans.chunks(MOST).all(|spans| {
+        let range = spans[0].1.start..spans[spans.len() - 1].1.end;
+        let bytes = &mut bytes[range];
+        let local = IoVec {
+            base: bytes.as_mut_ptr() as u64,
+            len: bytes.len(),
+        };
+        let remote: Vec<IoVec> = spans
+            .iter()
+            .map(|(at, range)| IoVec {
+                base: *at,
+                len: range.len(),
+            })
+            .collect();
+        let count = remote.len() as std::ffi::c_ulong;
+        let read = unsafe { process_vm_readv(pid as i32, &local, 1, remote.as_ptr(), count, 0) };
+        read == bytes.len() as isize
+    })
+}
+
+impl Cells {
+    pub fn new(entries: &[&Entry]) -> Cells {
+        const GAP: u64 = 4096;
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_unstable_by_key(|i| entries[*i].addr);
+        let mut spans: Vec<(u64, Range<usize>)> = Vec::new();
+        let mut places = vec![(0, 0..0); entries.len()];
+        for i in order {
+            let (start, len) = (entries[i].addr, entries[i].stored_len());
+            let near =
+                |(at, range): &&mut (u64, Range<usize>)| start <= at + range.len() as u64 + GAP;
+            if spans.last_mut().filter(near).is_none() {
+                let end = spans.last().map_or(0, |(_, r)| r.end);
+                spans.push((start, end..end));
+            }
+            let span = spans.len() - 1;
+            let (at, range) = &mut spans[span];
+            let from = range.start + (start - *at) as usize;
+            range.end = range.end.max(from + len);
+            places[i] = (span, from..from + len);
+        }
+        Cells {
+            bytes: vec![0; spans.last().map_or(0, |(_, r)| r.end)],
+            readable: vec![false; entries.len()],
+            spans,
+            places,
+            together: true,
+        }
+    }
+
+    pub fn read(&mut self, process: &Process) {
+        if self.together && read_together(process.pid(), &self.spans, &mut self.bytes) {
+            self.readable.fill(true);
+            return;
+        }
+        // Not allowed for a client that needed the password, for example.
+        self.together = false;
+        let whole: Vec<bool> = self
+            .spans
+            .iter()
+            .map(|(at, range)| process.read(*at, &mut self.bytes[range.clone()]).is_ok())
+            .collect();
+        for ((span, place), readable) in self.places.iter().zip(&mut self.readable) {
+            // Something between two cells may be unreadable, not they.
+            *readable = whole[*span] || {
+                let (at, range) = &self.spans[*span];
+                let at = at + (place.start - range.start) as u64;
+                process.read(at, &mut self.bytes[place.clone()]).is_ok()
+            };
+        }
+    }
+
+    /// What `read` found for the entry given at this place.
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        self.readable[i].then(|| &self.bytes[self.places[i].1.clone()])
+    }
+}
+
+impl Entry {
+    /// Bytes that are read to know the value and that the cell is the flag's.
+    fn stored_len(&self) -> usize {
+        match self.name_ptr {
+            Some(_) => self.kind.cell_size(),
+            None => self.kind.value_len(),
+        }
+    }
+
+    /// Whether these bytes still are this flag's.
+    pub fn owns(&self, cell: &[u8]) -> bool {
+        match (self.name_ptr, self.kind) {
+            (Some(ptr), _) => read_u64(&cell[8..]) == ptr,
+            (None, Kind::String) => plausible_string(cell),
+            (None, Kind::MsvcString) => plausible_msvc(cell),
+            _ => true,
+        }
+    }
+
+    pub fn moved(&self) -> String {
+        format!("{} is no longer at its address", self.name)
+    }
+}
+
 /// Reads a cell after checking that it still belongs to the flag.
 pub fn read_raw(process: &Process, entry: &Entry) -> Result<Raw, String> {
-    let len = match entry.name_ptr {
-        Some(_) => entry.kind.cell_size(),
-        None => entry.kind.value_len(),
-    };
-    let mut cell = vec![0u8; len];
+    let mut cell = vec![0u8; entry.stored_len()];
     process.read(entry.addr, &mut cell)?;
-    let ok = match entry.name_ptr {
-        Some(ptr) => read_u64(&cell[8..]) == ptr,
-        None => match entry.kind {
-            Kind::String => plausible_string(&cell),
-            Kind::MsvcString => plausible_msvc(&cell),
-            _ => true,
-        },
-    };
-    if !ok {
-        return Err(format!("{} is no longer at its address", entry.name));
+    if !entry.owns(&cell) {
+        return Err(entry.moved());
     }
     Ok(cell)
 }
@@ -620,19 +872,32 @@ mod tests {
             self.data.extend(words.iter().flat_map(|w| w.to_le_bytes()));
             at
         }
-        fn image(mut self) -> Image {
+        /// The data from `protected` on is a block of its own, not writable.
+        fn image(mut self, protected: Option<usize>) -> Image<'static> {
             self.code.resize(0x1000, 0xcc);
-            let block = |start, writable, code, data| Block {
-                start,
-                writable,
-                code,
-                data,
+            let data = BASE + 0x1000;
+            let end = data + self.data.len() as u64;
+            let split = protected.map_or(end, |at| data + at as u64);
+            let block = |start, end, perms: &str| {
+                Block::new(&MemRegion {
+                    start,
+                    end,
+                    perms: perms.into(),
+                    name: String::new(),
+                })
             };
+            let mut blocks = vec![block(BASE, data, "r-xp"), block(data, split, "rw-p")];
+            if split < end {
+                blocks.push(block(split, end, "r--p"));
+            }
+            let bytes = [self.code, self.data].concat();
             Image {
-                blocks: vec![
-                    block(BASE, false, true, self.code),
-                    block(BASE + 0x1000, true, false, self.data),
-                ],
+                blocks,
+                read: Box::new(move |addr, buf| {
+                    let at = (addr - BASE) as usize;
+                    buf.copy_from_slice(&bytes[at..at + buf.len()]);
+                    true
+                }),
             }
         }
     }
@@ -652,15 +917,8 @@ mod tests {
         f.words(&[b, 4, cell_log, 4 << 32 | 1]);
         // Its cell names another flag, so this row must go.
         f.words(&[s, 5, cell_a, 1]);
-        let mut image = f.image();
         // Write-protected, as in Sober.
-        let data = image.blocks[1].data.split_off(table);
-        image.blocks.push(Block {
-            start: BASE + 0x1000 + table as u64,
-            writable: false,
-            code: false,
-            data,
-        });
+        let image = f.image(Some(table));
         let r = decode(&image);
         let names: Vec<_> = r.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
@@ -690,11 +948,9 @@ mod tests {
         code.extend(rel(21, cell));
         code.extend([0xb9, 2, 0, 0, 0, 0x41, 0xb8, 4, 0, 0, 0, 0xe9]);
         f.code.extend(code);
-        let image = f.image();
-        let mut rows = Vec::new();
-        thunk_rows(&image, &image.blocks[0], &mut rows);
-        assert_eq!(rows.len(), 1);
-        let e = entry(&image, &rows[0], rows[0].kind.unwrap()).unwrap();
+        let r = decode(&f.image(None));
+        assert_eq!(r.entries.len(), 1);
+        let e = &r.entries[0];
         assert_eq!((e.name.as_str(), e.addr), ("DFFlagAlphaOne", cell));
     }
 

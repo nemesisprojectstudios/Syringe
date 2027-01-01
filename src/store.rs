@@ -1,14 +1,16 @@
 //! What Syringe remembers between runs: flags, presets, settings, history.
 
-use std::collections::BTreeMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::flags::{Flag, bare, flags_from_json, infer_type, validate};
+use crate::flags::{Flag, PREFIXES, bare, flags_from_json, infer_type, tidy, validate};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,7 +99,7 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Preset {
     pub id: String,
     pub name: String,
@@ -106,11 +108,15 @@ pub struct Preset {
     pub flags: Vec<Flag>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub timestamp: f64,
     pub action: String,
     pub flags: Vec<Flag>,
+    /// Itself as JSON, so that a new step does not format all older ones. A
+    /// snapshot never changes.
+    #[serde(skip)]
+    json: OnceCell<Arc<[u8]>>,
 }
 
 /// Values read from a client before Syringe changed anything.
@@ -265,70 +271,117 @@ fn load<T: DeserializeOwned + Default>(path: &Path, problems: &mut Vec<String>) 
     })
 }
 
+/// A list as Syringe writes it, or item by item as others do.
+fn load_list<T: DeserializeOwned>(
+    path: &Path,
+    problems: &mut Vec<String>,
+    lenient: impl Fn(&Value) -> Option<T>,
+) -> Vec<T> {
+    let text = std::fs::read(path).unwrap_or_default();
+    serde_json::from_slice(&text).unwrap_or_else(|_| {
+        let items: Vec<Value> = load(path, problems);
+        items.iter().filter_map(lenient).collect()
+    })
+}
+
 impl Store {
     pub fn open(dir: PathBuf) -> Store {
         let mut problems = Vec::new();
-        let list = |file: &str, problems: &mut Vec<String>| -> Vec<Value> {
-            load(&dir.join(file), problems)
-        };
         let str_of = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
         let flags_of =
             |v: &Value| flags_from_json(v["flags"].as_array().map_or(&[], Vec::as_slice));
-        let flags = flags_from_json(&list("flags.json", &mut problems));
-        let presets = list("presets.json", &mut problems)
-            .iter()
-            .enumerate()
-            .map(|(i, p)| Preset {
-                id: match str_of(p, "id") {
-                    id if id.is_empty() => format!("{:x}-{i}", now() as u64),
-                    id => id,
-                },
-                name: str_of(p, "name"),
-                color: str_of(p, "color"),
-                added_at: p["added_at"].as_f64().unwrap_or_default(),
-                flags: flags_of(p),
-            })
-            .collect();
-        let history = list("history.json", &mut problems)
-            .iter()
-            .map(|h| Snapshot {
-                timestamp: h["timestamp"].as_f64().unwrap_or_default(),
-                action: str_of(h, "action"),
-                flags: flags_of(h),
-            })
-            .collect();
+        let path = |file: &str| dir.join(file);
+        // Together these can be megabytes, so each has its own thread.
+        let (presets, history, defaults) = std::thread::scope(|s| {
+            let presets = s.spawn(|| {
+                let mut problems = Vec::new();
+                let mut presets = load_list(&path("presets.json"), &mut problems, |p| {
+                    Some(Preset {
+                        id: str_of(p, "id"),
+                        name: str_of(p, "name"),
+                        color: str_of(p, "color"),
+                        added_at: p["added_at"].as_f64().unwrap_or_default(),
+                        flags: flags_of(p),
+                    })
+                });
+                for (i, p) in presets.iter_mut().enumerate() {
+                    p.flags = tidy(std::mem::take(&mut p.flags));
+                    if p.id.is_empty() {
+                        p.id = format!("{:x}-{i}", now() as u64);
+                    }
+                }
+                (presets, problems)
+            });
+            let history = s.spawn(|| {
+                let mut problems = Vec::new();
+                let mut history = load_list(&path("history.json"), &mut problems, |h| {
+                    Some(Snapshot {
+                        timestamp: h["timestamp"].as_f64().unwrap_or_default(),
+                        action: str_of(h, "action"),
+                        flags: flags_of(h),
+                        json: OnceCell::new(),
+                    })
+                });
+                for h in &mut history {
+                    h.flags = tidy(std::mem::take(&mut h.flags));
+                }
+                (history, problems)
+            });
+            let mut problems = Vec::new();
+            let defaults = load(&path("defaults.json"), &mut problems);
+            let done = "reading a file does not panic";
+            (
+                presets.join().expect(done),
+                history.join().expect(done),
+                (defaults, problems),
+            )
+        });
+        let flags = load_list(&path("flags.json"), &mut problems, Flag::from_json);
+        let settings = load(&path("settings.json"), &mut problems);
+        problems.extend(presets.1.into_iter().chain(history.1).chain(defaults.1));
         Store {
-            settings: load(&dir.join("settings.json"), &mut problems),
-            defaults: load(&dir.join("defaults.json"), &mut problems),
             dir,
-            flags,
-            presets,
-            history,
+            flags: tidy(flags),
+            presets: presets.0,
+            settings,
+            history: history.0,
+            defaults: defaults.0,
             problems,
         }
     }
 
-    fn save(&mut self, file: &str, value: &Value) {
-        let text = serde_json::to_string_pretty(value).unwrap_or_default();
-        if let Err(e) = write_atomic(&self.dir.join(file), text.as_bytes()) {
+    fn save(&mut self, file: &str, text: serde_json::Result<Vec<u8>>) {
+        let saved = text
+            .map_err(io::Error::from)
+            .and_then(|text| write_atomic(&self.dir.join(file), &text));
+        if let Err(e) = saved {
             self.problems.push(format!("cannot save {file}: {e}"));
         }
     }
 
     pub fn save_flags(&mut self) {
-        self.save("flags.json", &json!(self.flags));
+        self.save("flags.json", serde_json::to_vec_pretty(&self.flags));
     }
     pub fn save_presets(&mut self) {
-        self.save("presets.json", &json!(self.presets));
+        self.save("presets.json", serde_json::to_vec_pretty(&self.presets));
     }
     pub fn save_settings(&mut self) {
-        self.save("settings.json", &json!(self.settings));
+        self.save("settings.json", serde_json::to_vec_pretty(&self.settings));
     }
     pub fn save_history(&mut self) {
-        self.save("history.json", &json!(self.history));
+        let steps: serde_json::Result<Vec<&[u8]>> = self
+            .history
+            .iter()
+            .map(|h| match h.json.get() {
+                Some(json) => Ok(&**json),
+                None => serde_json::to_vec(h).map(|json| &**h.json.get_or_init(|| json.into())),
+            })
+            .collect();
+        let text = steps.map(|steps| [&b"["[..], &steps.join(&b','), b"]"].concat());
+        self.save("history.json", text);
     }
     pub fn save_defaults(&mut self) {
-        self.save("defaults.json", &json!(self.defaults));
+        self.save("defaults.json", serde_json::to_vec_pretty(&self.defaults));
     }
 
     /// Keeps the current list so an edit can be undone.
@@ -343,6 +396,7 @@ impl Store {
                 timestamp: now(),
                 action: action.to_string(),
                 flags: self.flags.clone(),
+                json: OnceCell::new(),
             },
         );
         self.history.truncate(limit);
@@ -350,19 +404,30 @@ impl Store {
     }
 
     pub fn find(&self, name: &str) -> Option<usize> {
-        self.flags.iter().position(|f| bare(&f.name) == bare(name))
+        let wanted = bare(name);
+        // The cheap test comes first: it rules out nearly all.
+        let is = |f: &Flag| f.name.ends_with(wanted) && bare(&f.name) == wanted;
+        self.flags.iter().position(is)
+    }
+
+    /// Like `find`, for many names at once.
+    pub fn places<'a>(&self, names: impl Iterator<Item = &'a str>) -> Vec<Option<usize>> {
+        let places = by_name(&self.flags);
+        names.map(|n| places.get(bare(n)).copied()).collect()
     }
 
     /// Adds flags, skipping names already present. Returns (added, errors).
     pub fn add_flags(&mut self, flags: Vec<Flag>, action: &str) -> (usize, Vec<String>) {
         self.snapshot(action);
         let (mut added, mut errors) = (0, Vec::new());
+        let mut names: HashSet<String> = self.flags.iter().map(|f| bare(&f.name).into()).collect();
         for flag in flags {
-            if self.find(&flag.name).is_some() {
+            if names.contains(bare(&flag.name)) {
                 errors.push(format!("{} is already in the list", flag.name));
             } else if let Err(e) = validate(&flag.name, flag.kind, &flag.value) {
                 errors.push(e);
             } else {
+                names.insert(bare(&flag.name).into());
                 self.flags.push(flag.portable());
                 added += 1;
             }
@@ -405,21 +470,30 @@ impl Store {
         };
         self.snapshot(&format!("Before preset \"{}\"", preset.name));
         let mut flags = preset.flags;
-        for flag in &mut flags {
+        let places = self.places(flags.iter().map(|f| f.name.as_str()));
+        for (flag, place) in flags.iter_mut().zip(places) {
             flag.kind = infer_type(&flag.name, &flag.value);
             // The captured original describes the client, not the preset.
-            if let Some(i) = self.find(&flag.name) {
+            if let Some(i) = place {
                 flag.original_value = self.flags[i].original_value.clone();
             }
         }
-        let outgoing = std::mem::replace(&mut self.flags, flags)
-            .into_iter()
-            .filter(|old| {
-                old.enabled && !self.find(&old.name).is_some_and(|i| self.flags[i].enabled)
-            })
-            .collect();
+        let old = std::mem::replace(&mut self.flags, flags);
+        let outgoing = self.not_enabled(old);
         self.save_flags();
         outgoing
+    }
+
+    /// Those of the `old` flags that were on and are not in the list now.
+    pub fn not_enabled(&self, old: Vec<Flag>) -> Vec<Flag> {
+        let places = self.places(old.iter().map(|f| f.name.as_str()));
+        let gone =
+            |(_, place): &(Flag, Option<usize>)| !place.is_some_and(|i| self.flags[i].enabled);
+        let old = old.into_iter().zip(places);
+        old.filter(gone)
+            .map(|(f, _)| f)
+            .filter(|f| f.enabled)
+            .collect()
     }
 
     pub fn analyze_merge(&self, index: usize) -> Merge {
@@ -428,9 +502,11 @@ impl Store {
             identical: 0,
             conflicts: Vec::new(),
         };
+        let places = by_name(&self.flags);
         for incoming in self.presets.get(index).map_or(&[][..], |p| &p.flags) {
             let incoming = incoming.portable();
-            match self.find(&incoming.name).map(|i| self.flags[i].portable()) {
+            let place = places.get(bare(&incoming.name));
+            match place.map(|i| self.flags[*i].portable()) {
                 None => merge.added.push(incoming),
                 Some(current) if current == incoming => merge.identical += 1,
                 Some(current) => merge.conflicts.push(Conflict { current, incoming }),
@@ -462,12 +538,21 @@ impl Store {
             .or_else(|| self.defaults.values.get(&flag.name).cloned())
             .or_else(|| {
                 // The client may register the flag under another prefix.
-                let mut values = self.defaults.values.iter();
-                values
-                    .find(|(n, v)| bare(n) == bare(&flag.name) && infer_type(n, v) == flag.kind)
+                let name = bare(&flag.name);
+                let prefixes = PREFIXES.iter().map(|(prefix, _)| *prefix);
+                prefixes
+                    .chain([""])
+                    .filter_map(|p| self.defaults.values.get_key_value(&format!("{p}{name}")))
+                    .find(|(n, v)| bare(n) == name && infer_type(n, v) == flag.kind)
                     .map(|(_, v)| v.clone())
             })
     }
+}
+
+/// Bare name -> first place in the list.
+fn by_name(flags: &[Flag]) -> HashMap<&str, usize> {
+    let places = flags.iter().enumerate().rev();
+    places.map(|(i, f)| (bare(&f.name), i)).collect()
 }
 
 #[cfg(test)]
@@ -490,6 +575,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("syringe-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Store::open(dir)
+    }
+
+    #[test]
+    fn reads_lists_of_others() {
+        let s = store("lenient");
+        let text = r#"[{"name": "DFlagFoo", "value": 1}, {"name": "Foo", "value": "2"}, 3]"#;
+        write_atomic(&s.dir.join("flags.json"), text.as_bytes()).unwrap();
+        let own = r#"[{"name": " DFlagFoo", "value": "1", "type": "string", "enabled": true},
+            {"name": "FIntFoo", "value": "2", "type": "int", "enabled": true}]"#;
+        let preset = format!(
+            r##"[{{"id": "", "name": "P", "color": "#fff", "added_at": 1.0, "flags": {own}}}]"##
+        );
+        write_atomic(&s.dir.join("presets.json"), preset.as_bytes()).unwrap();
+        let s = Store::open(s.dir);
+        assert!(s.problems.is_empty(), "{:?}", s.problems);
+        assert_eq!(s.flags, [Flag::new("Foo", "1")]);
+        assert!(!s.presets[0].id.is_empty());
+        let names: Vec<&str> = s.presets[0].flags.iter().map(|f| &*f.name).collect();
+        assert_eq!(names, ["Foo"]);
     }
 
     #[test]

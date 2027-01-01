@@ -28,7 +28,7 @@ impl Type {
     }
 }
 
-const PREFIXES: [(&str, Type); 15] = [
+pub const PREFIXES: [(&str, Type); 15] = [
     ("DFString", Type::String),
     ("SFString", Type::String),
     ("FString", Type::String),
@@ -126,7 +126,7 @@ pub enum Status {
     Failed,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Flag {
     pub name: String,
     pub value: String,
@@ -135,11 +135,11 @@ pub struct Flag {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_value: Option<String>,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bind: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unapply_bind: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cycle_states: Vec<String>,
     #[serde(skip)]
     pub status: Status,
@@ -228,12 +228,24 @@ pub fn flags_from_json(items: &[Value]) -> Vec<Flag> {
     dedupe(items.iter().filter_map(Flag::from_json).collect())
 }
 
-fn dedupe(flags: Vec<Flag>) -> Vec<Flag> {
-    let mut seen = std::collections::HashSet::new();
+/// Gives flags that were read field by field what `flags_from_json` ensures.
+pub fn tidy(mut flags: Vec<Flag>) -> Vec<Flag> {
+    for f in &mut flags {
+        if f.name.starts_with("DFlag") || f.name.trim() != f.name {
+            f.name = heal_name(&f.name);
+        }
+        f.kind = split_name(&f.name).map_or(f.kind, |(_, kind, _)| kind);
+    }
+    flags.retain(|f| !f.name.is_empty());
+    dedupe(flags)
+}
+
+fn dedupe(mut flags: Vec<Flag>) -> Vec<Flag> {
+    let mut seen = std::collections::HashSet::with_capacity(flags.len());
+    let first: Vec<bool> = flags.iter().map(|f| seen.insert(bare(&f.name))).collect();
+    let mut first = first.into_iter();
+    flags.retain(|_| first.next() == Some(true));
     flags
-        .into_iter()
-        .filter(|f| seen.insert(bare(&f.name).to_string()))
-        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
