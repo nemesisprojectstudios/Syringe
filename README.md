@@ -1,8 +1,8 @@
 # Syringe
 
 A native Rust fork of [Roblox Fastflag Manager](https://github.com/4anti/Roblox-Fastflag-Manager)
-for Linux. It changes FastFlags in the memory of the running client, to test
-whether the upstream approach works on Linux.
+for Linux, with a Windows version. It changes FastFlags in the memory of the
+running client, to test whether the upstream approach works on Linux.
 
 Changing a client's memory is against Roblox's terms and can cost an account.
 Use a throwaway one.
@@ -15,6 +15,8 @@ Use a throwaway one.
 | Mocktail | yes | tested on Roblox 2.736 |
 | Nightcap | yes | refuses access; needs "Attach as administrator" |
 | Sober | yes | tested on Sober 1.9.0 with Roblox 2.750; needs "Attach as administrator" |
+| Windows: Roblox | yes | not tested on Windows; see below |
+| Windows: Bloxstrap, Fishstrap, Froststrap, Voidstrap, Plexity | yes | same |
 
 Mocktail and Tophat can be read without a password when Syringe starts them,
 from its Launch button or a Play link. A client started elsewhere needs
@@ -26,6 +28,20 @@ Clients do react to live writes: with every log flag raised in memory only,
 Roblox 2.749 wrote 290,000 log lines at start instead of 190. Some flags are read
 only once during start-up, so a live change comes too late. For those, switch on
 "Also write the runtimes' flag files" in Settings.
+
+### Windows
+
+This part compiles and its flag scanner passes tests on simulated memory. It has
+not run on Windows or against a real Windows client yet.
+
+Flags go into `ClientAppSettings.json` by default and apply at the next launch.
+For live changes Syringe asks Windows only for the rights to change, read and
+write the client's memory (`0x38`), like the original tool. Roblox's protection
+(Hyperion) is reported to refuse requests that also ask to query the process.
+Whether it accepts this one, and lets the writes through, is untested. The
+original tool also writes through hidden system calls; Syringe does not. A
+refusal is shown in the log. "Attach as administrator" restarts Syringe with
+administrator rights, which may not help against Hyperion.
 
 ## Features
 
@@ -40,8 +56,8 @@ only once during start-up, so a live change comes too late. For those, switch on
 
 Differences from upstream: no ads, telemetry, anti-tamper code or hidden system
 calls. The Windows version changer is replaced by the runtime's own update. The
-frame cap change and writing flag files are off by default. Text longer than 22
-characters needs flag files.
+frame cap change is off by default, and so is writing flag files on Linux. Text
+longer than 22 characters (Windows: 15) needs flag files.
 
 ## Build
 
@@ -51,7 +67,12 @@ in `../Ramona`.
     cargo build --release
     ./target/release/syringe
 
-File dialogs need `zenity`. Hotkeys need read access to `/dev/input`, usually
+The Windows program can be built on Linux with MinGW (`mingw-w64-gcc`) and the
+Rust standard library for `x86_64-pc-windows-gnu`:
+
+    cargo build --release --target x86_64-pc-windows-gnu
+
+On Linux, file dialogs need `zenity`. Hotkeys need read access to `/dev/input`, usually
 through the `input` group. Run `syringe --help` for the command line.
 
 ## Tests

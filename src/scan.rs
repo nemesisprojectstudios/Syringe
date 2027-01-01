@@ -1,6 +1,7 @@
 //! Finds the FastFlag registry inside a running Android Roblox client.
 //!
-//! The Linux runtimes all run the Android build's libroblox.so. It registers
+//! The Linux runtimes all run the Android build's libroblox.so; for the Windows
+//! client see `scan_windows`. The Android build registers
 //! every native flag at start-up in one of two ways, both readable from
 //! outside:
 //!
@@ -25,7 +26,12 @@ pub enum Kind {
     Bool,
     Int,
     Log,
+    /// Only the Windows client has native ones.
+    Float,
+    /// A libc++ string, as on Android.
     String,
+    /// A string of Microsoft's library, as in the Windows client.
+    MsvcString,
 }
 
 impl Kind {
@@ -33,7 +39,38 @@ impl Kind {
         match self {
             Kind::Bool => Type::Bool,
             Kind::Int | Kind::Log => Type::Int,
-            Kind::String => Type::String,
+            Kind::Float => Type::Float,
+            Kind::String | Kind::MsvcString => Type::String,
+        }
+    }
+
+    /// The part of a full name between the scope and the bare name.
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Kind::Bool => "FFlag",
+            Kind::Int => "FInt",
+            Kind::Log => "FLog",
+            Kind::Float => "FFloat",
+            Kind::String | Kind::MsvcString => "FString",
+        }
+    }
+
+    /// Bytes the value itself takes.
+    pub(crate) fn value_len(self) -> usize {
+        match self {
+            Kind::Bool | Kind::Log => 1,
+            Kind::Int | Kind::Float => 4,
+            Kind::String => 24,
+            Kind::MsvcString => 32,
+        }
+    }
+
+    /// Longest text that fits inside the string object itself.
+    pub fn max_text(self) -> usize {
+        match self {
+            Kind::String => 22,
+            Kind::MsvcString => 15,
+            _ => usize::MAX,
         }
     }
 
@@ -55,13 +92,25 @@ pub struct Entry {
     name_ptr: Option<u64>,
 }
 
+impl Entry {
+    /// An entry whose cell does not point back at its name.
+    pub(crate) fn unnamed(name: String, kind: Kind, addr: u64) -> Entry {
+        Entry {
+            name,
+            kind,
+            addr,
+            name_ptr: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Registry {
     pub entries: Vec<Entry>,
     /// Bare name -> indices, because a DF and an F flag may share one.
     index: HashMap<String, Vec<usize>>,
     pub base: u64,
-    /// GNU build id of the client library.
+    /// GNU build id of the client library, or the Windows version folder.
     pub build: String,
 }
 
@@ -69,10 +118,8 @@ const SCOPE_FAST: u32 = 1;
 const SCOPE_DYNAMIC: u32 = 2;
 const SCOPE_SYNCED: u32 = 4;
 
-/// Longest string libc++ keeps inside the 24-byte object.
-pub const MAX_INLINE_STRING: usize = 22;
 /// A client has about 14,000 flags; far fewer means the scan went wrong.
-const MIN_FLAGS: usize = 1000;
+pub(crate) const MIN_FLAGS: usize = 1000;
 
 struct Block {
     start: u64,
@@ -115,11 +162,11 @@ impl Image {
     }
 }
 
-fn read_u64(b: &[u8]) -> u64 {
+pub(crate) fn read_u64(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().expect("eight bytes"))
 }
 
-fn read_u32(b: &[u8]) -> u32 {
+pub(crate) fn read_u32(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().expect("four bytes"))
 }
 
@@ -279,14 +326,8 @@ fn entry(image: &Image, row: &Row, kind: Kind) -> Option<Entry> {
         SCOPE_SYNCED => "S",
         _ => return None,
     };
-    let suffix = match kind {
-        Kind::Bool => "FFlag",
-        Kind::Int => "FInt",
-        Kind::Log => "FLog",
-        Kind::String => "FString",
-    };
     Some(Entry {
-        name: format!("{scope}{suffix}{name}"),
+        name: format!("{scope}{}{name}", kind.prefix()),
         kind,
         addr: row.cell,
         name_ptr: named.then(|| read_u64(&cell[8..])),
@@ -297,10 +338,34 @@ fn entry(image: &Image, row: &Row, kind: Kind) -> Option<Entry> {
 /// capacity, the size and a pointer.
 fn plausible_string(cell: &[u8]) -> bool {
     if cell[0] & 1 == 0 {
-        return usize::from(cell[0] >> 1) <= MAX_INLINE_STRING;
+        return usize::from(cell[0] >> 1) <= Kind::String.max_text();
     }
     let (cap, size, ptr) = (read_u64(cell), read_u64(&cell[8..]), read_u64(&cell[16..]));
     size < cap && cap < 1 << 30 && ptr > 0xffff
+}
+
+/// A Microsoft string: 16 bytes of text or a pointer, the size, the capacity.
+/// A capacity of 15 means the text is inside.
+pub(crate) fn plausible_msvc(cell: &[u8]) -> bool {
+    let (ptr, size, cap) = (read_u64(cell), read_u64(&cell[16..]), read_u64(&cell[24..]));
+    size <= cap && cap < 1 << 30 && (cap == 15 || cap > 15 && ptr > 0xffff)
+}
+
+/// The text of a Microsoft string, if it has at most `max` bytes.
+pub(crate) fn msvc_string(
+    cell: &[u8],
+    max: u64,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Option<Vec<u8>> {
+    let size = read_u64(&cell[16..]);
+    if !plausible_msvc(cell) || size > max {
+        return None;
+    }
+    if read_u64(&cell[24..]) == 15 {
+        return Some(cell[..size as usize].to_vec());
+    }
+    let mut text = vec![0; size as usize];
+    read(read_u64(cell), &mut text).then_some(text)
 }
 
 fn build_id(image: &Image) -> String {
@@ -321,6 +386,18 @@ fn build_id(image: &Image) -> String {
 }
 
 impl Registry {
+    pub(crate) fn new(base: u64, build: String, entries: Vec<Entry>) -> Registry {
+        let mut registry = Registry {
+            base,
+            build,
+            ..Default::default()
+        };
+        for entry in entries {
+            registry.push(entry);
+        }
+        registry
+    }
+
     fn push(&mut self, entry: Entry) {
         self.index
             .entry(bare(&entry.name).to_string())
@@ -357,11 +434,19 @@ pub type Raw = Vec<u8>;
 
 /// Reads a cell after checking that it still belongs to the flag.
 pub fn read_raw(process: &Process, entry: &Entry) -> Result<Raw, String> {
-    let mut cell = vec![0u8; entry.kind.cell_size()];
+    let len = match entry.name_ptr {
+        Some(_) => entry.kind.cell_size(),
+        None => entry.kind.value_len(),
+    };
+    let mut cell = vec![0u8; len];
     process.read(entry.addr, &mut cell)?;
     let ok = match entry.name_ptr {
         Some(ptr) => read_u64(&cell[8..]) == ptr,
-        None => entry.kind != Kind::String || plausible_string(&cell),
+        None => match entry.kind {
+            Kind::String => plausible_string(&cell),
+            Kind::MsvcString => plausible_msvc(&cell),
+            _ => true,
+        },
     };
     if !ok {
         return Err(format!("{} is no longer at its address", entry.name));
@@ -375,6 +460,11 @@ pub fn decode_value(process: &Process, kind: Kind, cell: &[u8]) -> Option<String
         Kind::Int => (read_u32(cell) as i32).to_string(),
         // The level is the low byte; the next one selects the channel.
         Kind::Log => cell[0].to_string(),
+        Kind::Float => f32::from_bits(read_u32(cell)).to_string(),
+        Kind::MsvcString => {
+            let read = |addr, buf: &mut [u8]| process.read(addr, buf).is_ok();
+            String::from_utf8_lossy(&msvc_string(cell, 1 << 16, &read)?).into_owned()
+        }
         Kind::String if cell[0] & 1 == 0 => {
             String::from_utf8_lossy(cell.get(1..1 + usize::from(cell[0] >> 1))?).into_owned()
         }
@@ -411,7 +501,19 @@ pub fn encode_value(kind: Kind, value: &str) -> Result<Option<Raw>, String> {
             v.parse::<u8>()
                 .map_err(|_| format!("\"{value}\" is not a log level (0-255)"))?,
         ],
-        Kind::String if value.len() > MAX_INLINE_STRING => return Ok(None),
+        Kind::Float => v
+            .parse::<f32>()
+            .map_err(|_| format!("\"{value}\" is not a number"))?
+            .to_le_bytes()
+            .into(),
+        Kind::String | Kind::MsvcString if value.len() > kind.max_text() => return Ok(None),
+        Kind::MsvcString => {
+            let mut cell = vec![0u8; 32];
+            cell[..value.len()].copy_from_slice(value.as_bytes());
+            cell[16] = value.len() as u8;
+            cell[24] = 15;
+            cell
+        }
         Kind::String => {
             // The whole object, so a string that was long becomes inline. The
             // old buffer stays allocated, which lets a revert restore it.
@@ -436,12 +538,7 @@ pub fn write_value(process: &Process, entry: &Entry, value: &str) -> Result<bool
 /// Puts back bytes taken with `read_raw`.
 pub fn restore(process: &Process, entry: &Entry, raw: &Raw) -> Result<(), String> {
     read_raw(process, entry)?;
-    let len = match entry.kind {
-        Kind::Bool | Kind::Log => 1,
-        Kind::Int => 4,
-        Kind::String => 24,
-    };
-    write_checked(process, entry, &raw[..len])
+    write_checked(process, entry, &raw[..entry.kind.value_len()])
 }
 
 fn write_checked(process: &Process, entry: &Entry, bytes: &[u8]) -> Result<(), String> {
@@ -480,7 +577,7 @@ pub fn export(registry: &Registry, format: &str) -> String {
         "hpp" => {
             let mut out = format!(
                 "#pragma once\n#include <cstdint>\n#include <string>\n\n// {} flags, offsets \
-                 from the start of libroblox.so\nnamespace FFlagOffsets {{\n    inline \
+                 from the start of the client\nnamespace FFlagOffsets {{\n    inline \
                  std::string ClientVersion = \"{}\";\n\n    namespace FFlags {{\n",
                 registry.entries.len(),
                 registry.build
@@ -610,11 +707,25 @@ mod tests {
         );
         assert!(encode_value(Kind::Int, "x").is_err());
         assert!(encode_value(Kind::Log, "300").is_err());
-        let max = "x".repeat(MAX_INLINE_STRING);
+        let max = "x".repeat(Kind::String.max_text());
         let cell = encode_value(Kind::String, &max).unwrap().unwrap();
         assert!(plausible_string(&cell));
         assert_eq!((cell[0], cell[23]), (44, 0));
         assert_eq!(encode_value(Kind::String, &(max + "x")).unwrap(), None);
+
+        let max = "x".repeat(Kind::MsvcString.max_text());
+        let cell = encode_value(Kind::MsvcString, &max).unwrap().unwrap();
+        let text = msvc_string(&cell, 100, &|_, _| false).unwrap();
+        assert_eq!((cell.len(), cell[15], text), (32, 0, max.clone().into()));
+        assert_eq!(encode_value(Kind::MsvcString, &(max + "x")).unwrap(), None);
+        // Long text sits behind a pointer.
+        let cell: Vec<u8> = [0x20000u64, 0, 20, 31].map(u64::to_le_bytes).concat();
+        let read = |addr: u64, buf: &mut [u8]| {
+            buf.fill(b'y');
+            addr == 0x20000
+        };
+        assert_eq!(msvc_string(&cell, 100, &read), Some(vec![b'y'; 20]));
+        assert_eq!(msvc_string(&cell, 19, &read), None);
     }
 
     /// Read, write, restore through Ramona on this process's own memory.

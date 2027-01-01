@@ -1,17 +1,20 @@
-//! The Linux Roblox runtimes: where each keeps its flags and settings, how it
+//! The Roblox runtimes: where each keeps its flags and settings, how it
 //! is started, and how its running client is recognised.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ramona::platform::{self, MemRegion, ProcessInfo};
+use ramona::platform::{self, MemRegion, Process, ProcessInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::flags::{Flag, Type, parse_bool};
-use crate::store::{config_dir, home, write_atomic, xdg};
+use crate::store::{config_dir, write_atomic};
+#[cfg(unix)]
+use crate::store::{home, xdg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
@@ -21,6 +24,8 @@ pub enum Family {
     Mocktail,
     /// Native binary with XDG directories.
     Tophat,
+    /// The Windows player, or a launcher that installs its own copy of it.
+    Windows,
 }
 
 #[derive(Clone, Debug)]
@@ -31,17 +36,22 @@ pub struct Runtime {
     pub flag_file: PathBuf,
     /// Roblox's own settings folder (GlobalBasicSettings_*.xml).
     pub app_data: PathBuf,
-    /// Describes the installed Roblox package, where the runtime has one.
+    /// Describes the installed Roblox package, where the runtime has one. On
+    /// Windows the version folder itself.
     current: PathBuf,
     /// Program and arguments that start the player.
     pub command: Vec<String>,
 }
 
+#[cfg(unix)]
 const SOBER: &str = "org.vinegarhq.Sober";
+#[cfg(unix)]
 const MOCKTAIL: &str = "space.bigrat.mocktail";
+#[cfg(unix)]
 const NIGHTCAP: &str = "io.github.CoderDayton.nightcap";
 
 /// A Flatpak runtime by its application id.
+#[cfg(unix)]
 pub fn sandboxed(id: &str) -> Runtime {
     let var = home().join(".var/app").join(id);
     let mut command: Vec<String> = ["flatpak", "run", id].map(String::from).into();
@@ -75,6 +85,7 @@ pub fn sandboxed(id: &str) -> Runtime {
     }
 }
 
+#[cfg(unix)]
 fn tophat(program: String) -> Runtime {
     let data = xdg("XDG_DATA_HOME", ".local/share").join("Tophat");
     Runtime {
@@ -89,6 +100,7 @@ fn tophat(program: String) -> Runtime {
 }
 
 /// Tophat on PATH, else the program its menu entry starts.
+#[cfg(unix)]
 fn find_tophat() -> Option<String> {
     let on_path = std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
@@ -110,6 +122,7 @@ fn find_tophat() -> Option<String> {
 
 /// Every installed runtime. Unknown Mocktail forks are recognised by their
 /// config folder.
+#[cfg(unix)]
 pub fn detect() -> Vec<Runtime> {
     let installed = |id: &str| {
         [
@@ -137,6 +150,64 @@ pub fn detect() -> Vec<Runtime> {
     out
 }
 
+/// Every installed runtime.
+#[cfg(windows)]
+pub fn detect() -> Vec<Runtime> {
+    std::env::var_os("LOCALAPPDATA").map_or_else(Vec::new, |d| windows_runtimes(Path::new(&d)))
+}
+
+const PLAYER: &str = "RobloxPlayerBeta.exe";
+/// Folder in %LOCALAPPDATA%, and the folder in it that holds the versions.
+/// The first is Roblox itself, the others replace its launcher.
+const LAUNCHERS: [(&str, &str); 6] = [
+    ("Roblox", "Versions"),
+    ("Bloxstrap", "Versions"),
+    ("Fishstrap", "Versions"),
+    ("Froststrap", "Versions"),
+    ("Voidstrap", "RblxVersions"),
+    ("Plexity", "Versions"),
+];
+
+/// The Windows installs below %LOCALAPPDATA%, each at its newest version.
+pub fn windows_runtimes(local: &Path) -> Vec<Runtime> {
+    let newest = |versions: PathBuf| {
+        let folders = std::fs::read_dir(versions).ok()?.flatten();
+        // Folder times change with every flag file, the player's does not.
+        let dated = folders.filter_map(|e| {
+            let player = std::fs::metadata(e.path().join(PLAYER)).ok()?;
+            Some((player.modified().ok()?, e.path()))
+        });
+        dated.max().map(|(_, path)| path)
+    };
+    let runtime = |(name, versions): (&str, &str)| {
+        let home = local.join(name);
+        let current = newest(home.join(versions))?;
+        let launcher = home.join(format!("{name}.exe"));
+        // Launchers copy this folder over every version they start.
+        let modifications = home.join("Modifications");
+        let settings = if modifications.is_dir() {
+            &modifications
+        } else {
+            &current
+        };
+        let (program, argument) = if launcher.is_file() {
+            (launcher, "-player")
+        } else {
+            (current.join(PLAYER), "-app")
+        };
+        Some(Runtime {
+            id: name.to_lowercase(),
+            name: name.into(),
+            family: Family::Windows,
+            flag_file: settings.join("ClientSettings/ClientAppSettings.json"),
+            app_data: local.join("Roblox"),
+            command: vec![program.to_string_lossy().into_owned(), argument.into()],
+            current,
+        })
+    };
+    LAUNCHERS.into_iter().filter_map(runtime).collect()
+}
+
 /// A process that has the Roblox client loaded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Game {
@@ -147,25 +218,33 @@ pub struct Game {
 impl Runtime {
     /// Version name of the Roblox package it will start.
     pub fn roblox_version(&self) -> Option<String> {
+        if self.family == Family::Windows {
+            return Some(self.current.file_name()?.to_string_lossy().into_owned());
+        }
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&self.current).ok()?).ok()?;
         Some(v.get("version_name")?.as_str()?.to_string())
     }
 
     pub fn launch(&self, link: Option<&str>) -> Result<std::process::Child, String> {
         let mut args = self.command[1..].to_vec();
+        if link.is_some() {
+            // Opens the start page; a link takes its place.
+            args.retain(|a| a != "-app");
+        }
         args.extend(link.map(String::from));
         platform::launch(&self.command[0], &args)
     }
 
     /// The command that updates the runtime, for Flatpak ones.
     pub fn update_command(&self) -> Option<Command> {
-        (self.family != Family::Tophat).then(|| {
+        matches!(self.family, Family::Sober | Family::Mocktail).then(|| {
             let mut c = Command::new("flatpak");
             c.args(["update", "-y", "--noninteractive", &self.id]);
             c
         })
     }
 
+    #[cfg(unix)]
     fn owns(&self, p: &ProcessInfo) -> bool {
         let read = |f: &str| std::fs::read(format!("/proc/{}/{f}", p.pid)).unwrap_or_default();
         if self.family == Family::Tophat {
@@ -236,6 +315,9 @@ impl Runtime {
             (Family::Sober, Type::Int) => value
                 .parse::<i64>()
                 .map_or_else(|_| json!(value), |n| json!(n)),
+            // As the launchers write them.
+            (Family::Windows, Type::Bool) if parse_bool(value) == Some(true) => json!("True"),
+            (Family::Windows, Type::Bool) => json!("False"),
             (_, Type::Bool) => json!(value.to_ascii_lowercase()),
             (_, Type::String) => json!(flag.value),
             _ => json!(value),
@@ -260,24 +342,37 @@ impl Runtime {
     pub fn set_fps_unlock(&self, unlock: bool) -> Result<(), String> {
         for path in self.settings_files() {
             let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-            let mode = std::fs::metadata(&path).map_err(fail)?.permissions().mode();
-            let set_mode = |mode| {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).map_err(fail)
-            };
+            set_writable(&path, true).map_err(fail)?;
             if !unlock {
-                if mode & 0o200 == 0 {
-                    set_mode(mode | 0o200)?;
-                }
                 continue;
             }
             let text = std::fs::read_to_string(&path).map_err(fail)?;
             if let Some(new) = with_framerate_cap(&text, 9999).filter(|new| *new != text) {
                 write_atomic(&path, new.as_bytes()).map_err(fail)?;
             }
-            set_mode(mode & !0o222)?;
+            set_writable(&path, false).map_err(fail)?;
         }
         Ok(())
     }
+}
+
+fn set_writable(path: &Path, writable: bool) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    if permissions.readonly() != writable {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let mode = permissions.mode();
+        permissions.set_mode(if writable {
+            mode | 0o200
+        } else {
+            mode & !0o222
+        });
+    }
+    #[cfg(windows)]
+    permissions.set_readonly(!writable);
+    std::fs::set_permissions(path, permissions)
 }
 
 /// Splits off the comment lines a JSON file starts with.
@@ -291,6 +386,7 @@ fn split_header(text: &str) -> (&str, &str) {
 }
 
 /// Finds the running client among the runtimes' processes.
+#[cfg(unix)]
 pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
     platform::list_processes().ok()?.iter().find_map(|p| {
         let runtime = runtimes.iter().find(|r| r.owns(p))?;
@@ -300,6 +396,51 @@ pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
             runtime: runtime.id.clone(),
         })
     })
+}
+
+/// Finds the running client. Its path tells which install it belongs to; when
+/// Windows refuses access, attaching reports why.
+#[cfg(windows)]
+pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
+    let is_player = |p: &ProcessInfo| p.name.eq_ignore_ascii_case(PLAYER);
+    let pid = platform::list_processes()
+        .ok()?
+        .into_iter()
+        .find(is_player)?
+        .pid;
+    let maps = open_client(pid)
+        .and_then(|p| p.regions())
+        .unwrap_or_default();
+    let client = windows_client_regions(&maps);
+    let path = client.first().map_or("", |r| r.name.as_str());
+    let versions = |r: &&Runtime| {
+        r.current
+            .parent()
+            .is_some_and(|dir| Path::new(path).starts_with(dir))
+    };
+    let runtime = runtimes.iter().find(versions).or(runtimes.first())?;
+    Some(Game {
+        pid,
+        runtime: runtime.id.clone(),
+    })
+}
+
+/// Access rights for the client: change, read and write its memory. Hyperion is
+/// reported to refuse requests that also ask to query the process (0x400), which
+/// Ramona does by default.
+const CLIENT_RIGHT: Option<u32> = if cfg!(windows) { Some(0x38) } else { None };
+
+pub fn open_client(pid: u32) -> Result<Process, String> {
+    Process::open_with(pid, CLIENT_RIGHT)
+}
+
+/// The mappings of the Windows player's own image.
+pub fn windows_client_regions(all: &[MemRegion]) -> Vec<MemRegion> {
+    let file = |r: &&MemRegion| {
+        let name = r.name.rsplit(['\\', '/']).next().unwrap_or_default();
+        name.eq_ignore_ascii_case(PLAYER)
+    };
+    all.iter().filter(file).cloned().collect()
 }
 
 /// Sober loads the client from a memory file, whose name differs by version.
@@ -414,9 +555,12 @@ fn with_framerate_cap(text: &str, cap: u32) -> Option<String> {
     ))
 }
 
+#[cfg(unix)]
 const SCHEMES: [&str; 2] = ["x-scheme-handler/roblox", "x-scheme-handler/roblox-player"];
+#[cfg(unix)]
 const DESKTOP_FILE: &str = "syringe.desktop";
 
+#[cfg(unix)]
 fn xdg_mime(args: &[&str]) -> Result<String, String> {
     let out = Command::new("xdg-mime")
         .args(args)
@@ -431,6 +575,7 @@ fn xdg_mime(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+#[cfg(unix)]
 fn desktop_entry(exe: &str) -> String {
     let mut quoted = String::new();
     for c in exe.chars() {
@@ -449,6 +594,7 @@ fn desktop_entry(exe: &str) -> String {
 }
 
 /// Makes Syringe open roblox: links; returns the handler it replaced.
+#[cfg(unix)]
 pub fn take_links() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let path = xdg("XDG_DATA_HOME", ".local/share")
@@ -468,6 +614,7 @@ pub fn take_links() -> Result<String, String> {
 }
 
 /// Hands roblox: links back to the previous handler.
+#[cfg(unix)]
 pub fn release_links(previous: &str) -> Result<(), String> {
     if previous.is_empty() {
         return Err("no earlier link handler is known; choose one in your desktop settings".into());
@@ -477,6 +624,9 @@ pub fn release_links(previous: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(windows)]
+pub use crate::windows::{release_links, take_links};
 
 /// Only Roblox links may reach a runtime's command line.
 pub fn is_roblox_link(text: &str) -> bool {
@@ -647,11 +797,49 @@ mod tests {
     }
 
     #[test]
+    fn finds_windows_installs() {
+        let dir = std::env::temp_dir().join(format!("syringe-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(windows_runtimes(&dir).is_empty());
+        for path in [
+            "Roblox/Versions/version-1/RobloxPlayerBeta.exe",
+            "Roblox/Versions/version-studio/RobloxStudioBeta.exe",
+            "Bloxstrap/Versions/version-2/RobloxPlayerBeta.exe",
+            "Bloxstrap/Modifications/ClientSettings/ClientAppSettings.json",
+            "Bloxstrap/Bloxstrap.exe",
+        ] {
+            write_atomic(&dir.join(path), b"{}").unwrap();
+        }
+        let found = windows_runtimes(&dir);
+        let ids: Vec<&str> = found.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["roblox", "bloxstrap"]);
+        assert_eq!(found[0].roblox_version().as_deref(), Some("version-1"));
+        assert_eq!(found[0].command[1], "-app");
+        assert_eq!(found[1].command[1], "-player");
+
+        let mut managed = Managed::new();
+        let (a, b) = (Flag::new("FFlagA", "true"), Flag::new("DFIntB", "1"));
+        for r in &found {
+            r.write_flags(&[&a, &b], &mut managed).unwrap();
+        }
+        for path in [
+            "Roblox/Versions/version-1/ClientSettings/ClientAppSettings.json",
+            "Bloxstrap/Modifications/ClientSettings/ClientAppSettings.json",
+        ] {
+            let text = std::fs::read_to_string(dir.join(path)).unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v, json!({"FFlagA": "True", "DFIntB": "1"}));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn links_and_desktop_entry() {
         assert!(is_roblox_link("roblox-player:1+launchmode:play"));
         assert!(is_roblox_link("roblox://placeId=1"));
         assert!(!is_roblox_link("--roblox-lib"));
         assert!(!is_roblox_link("roblox://a\nb"));
+        #[cfg(unix)]
         assert!(desktop_entry("/a b/sy%r").contains("Exec=\"/a b/sy%%r\" %u\n"));
     }
 }

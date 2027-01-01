@@ -4,6 +4,7 @@
 //! the XDG variables at a throwaway profile first; see README, "Tests".
 //!
 //!     SYRINGE_LIVE=tophat cargo test --test live -- --ignored --nocapture
+#![cfg(unix)]
 
 use std::time::{Duration, Instant};
 

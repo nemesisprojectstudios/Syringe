@@ -5,7 +5,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::Child;
+#[cfg(unix)]
+use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -14,7 +16,7 @@ use ramona::platform::{self, Process};
 
 use crate::flags::{Flag, Status, Type, bare, same_value};
 use crate::runtimes::{self, Game, Runtime};
-use crate::scan::{self, Entry, Kind, Raw, Registry};
+use crate::scan::{self, Entry, Raw, Registry};
 use crate::store::{Enforcement, Store, config_dir, data_dir, now, write_atomic};
 
 #[derive(Debug)]
@@ -202,7 +204,9 @@ impl Engine {
             shared.say(Level::Bad, p);
         }
         let names: Vec<&str> = shared.runtimes.iter().map(|r| r.name.as_str()).collect();
-        let found = if names.is_empty() {
+        let found = if names.is_empty() && cfg!(windows) {
+            "No Roblox player is installed".to_string()
+        } else if names.is_empty() {
             "No supported runtime is installed (Sober, Mocktail, Nightcap, Tophat)".to_string()
         } else {
             format!("Runtimes: {}", names.join(", "))
@@ -311,6 +315,12 @@ impl Engine {
                 self.launch(None);
             }
             Cmd::Kill => self.kill(),
+            #[cfg(windows)]
+            Cmd::AttachAsAdmin => {
+                let refused = crate::windows::restart_as_admin();
+                self.say(Level::Warn, refused);
+            }
+            #[cfg(unix)]
             Cmd::AttachAsAdmin => {
                 self.elevate = true;
                 self.denied = None;
@@ -455,11 +465,7 @@ impl Engine {
     /// Opens the client's memory. None: it needs administrator rights, and
     /// the user has not asked for them.
     fn open(&mut self, game: &Game) -> Result<Option<Process>, String> {
-        let direct = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(format!("/proc/{}/mem", game.pid));
-        let refused = matches!(&direct, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+        let refused = needs_password(game.pid);
         let allowed = self.elevate || self.handle.lock().store.settings.auto_elevate;
         if refused && !allowed {
             self.denied = Some(game.pid);
@@ -481,7 +487,7 @@ impl Engine {
         if refused {
             self.busy("Waiting for your password", 0.0);
         }
-        let process = Process::open(game.pid);
+        let process = runtimes::open_client(game.pid);
         self.idle();
         let process = process.inspect_err(|e| {
             // Do not open one password dialog after the other.
@@ -489,6 +495,13 @@ impl Engine {
             let mut s = self.handle.lock();
             s.link = Link::NeedsAdmin(game.clone());
             s.say(Level::Bad, e.clone());
+            if cfg!(windows) {
+                s.say(
+                    Level::Warn,
+                    "Roblox's own protection may refuse every program, also as administrator. \
+                     Flags in the flag file still apply at the next launch",
+                );
+            }
         })?;
         if process.read_only() {
             self.say(Level::Warn, "The client's memory opened read-only");
@@ -498,7 +511,7 @@ impl Engine {
 
     fn scan(&self, process: &Process) -> Result<Registry, String> {
         let handle = self.handle.clone();
-        let result = scan::scan(process, &mut |p| {
+        let result = read_registry(process, &mut |p| {
             handle.lock().busy = Some(("Reading the flag registry".into(), p));
         });
         self.idle();
@@ -620,7 +633,10 @@ impl Engine {
             }
         }
         if manual && files_ok && self.handle.lock().store.settings.apply_sound {
+            #[cfg(windows)]
+            crate::windows::beep();
             // Optional: many systems have no sound theme player.
+            #[cfg(unix)]
             if let Ok(c) = Command::new("canberra-gtk-play")
                 .args(["-i", "complete"])
                 .spawn()
@@ -651,6 +667,11 @@ impl Engine {
 
     /// Brings every runtime's flag file in line; returns false on an error.
     fn sync_files(&self, wanted: &[&Flag]) -> bool {
+        // Every Roblox update for Windows comes in a new folder.
+        #[cfg(windows)]
+        {
+            self.handle.lock().runtimes = runtimes::detect();
+        }
         let runtimes = self.handle.lock().runtimes.clone();
         let mut managed = runtimes::load_managed();
         let mut ok = true;
@@ -685,7 +706,7 @@ impl Engine {
             for (_, r) in &mut results {
                 if r.status == Status::FileOnly {
                     r.status = Status::Failed;
-                    r.error = Some("text over 22 characters needs flag files".into());
+                    r.error = Some("a text this long needs flag files".into());
                 }
             }
         }
@@ -1135,7 +1156,7 @@ impl Attached {
     }
 
     fn write_entry(&mut self, flag: &Flag, e: &Entry, out: &mut Written) -> Result<bool, String> {
-        if e.kind == Kind::String && flag.value.len() > scan::MAX_INLINE_STRING {
+        if flag.value.len() > e.kind.max_text() {
             return Ok(false);
         }
         let raw = scan::read_raw(&self.process, e)?;
@@ -1165,7 +1186,38 @@ pub fn open_store() -> Store {
     Store::open(config_dir())
 }
 
+/// Lists the flags of the client this system runs.
+pub fn read_registry(process: &Process, progress: &mut dyn FnMut(f32)) -> Result<Registry, String> {
+    if cfg!(windows) {
+        crate::scan_windows::scan(process, progress)
+    } else {
+        scan::scan(process, progress)
+    }
+}
+
+/// Whether the kernel keeps this user out of the client's memory.
+#[cfg(unix)]
+fn needs_password(pid: u32) -> bool {
+    let direct = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(format!("/proc/{pid}/mem"));
+    matches!(&direct, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Windows has no password for single processes; opening one just fails.
+#[cfg(windows)]
+fn needs_password(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    platform::process_name(pid).is_some()
+}
+
 /// Running, not merely waiting for its parent to collect it.
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
         s.rsplit_once(')')
@@ -1177,7 +1229,11 @@ fn latest_release() -> Result<String, String> {
     let url = env!("CARGO_PKG_REPOSITORY")
         .replace("https://github.com/", "https://api.github.com/repos/")
         + "/releases/latest";
-    let out = Command::new("curl")
+    #[cfg(unix)]
+    let mut curl = Command::new("curl");
+    #[cfg(windows)]
+    let mut curl = crate::windows::quiet("curl");
+    let out = curl
         .args(["-fsSL", "--max-time", "15", "-A", "syringe", &url])
         .output()
         .map_err(|e| format!("cannot run curl: {e}"))?;
@@ -1191,7 +1247,7 @@ fn latest_release() -> Result<String, String> {
         .ok_or_else(|| "no published release found".into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -206,8 +206,6 @@ struct View {
     p: Palette,
 }
 
-const BUNDLED_NAMES: &str = include_str!("../data/flags.txt");
-
 pub fn run(h: Handle) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -235,7 +233,7 @@ impl App {
             catalog_search: String::new(),
             catalog_type: None,
             picked: HashSet::new(),
-            names: BUNDLED_NAMES.lines().map(String::from).collect(),
+            names: flags::BUNDLED_NAMES.lines().map(String::from).collect(),
             names_build: String::new(),
             dialog: None,
             error: String::new(),
@@ -324,6 +322,27 @@ impl App {
     }
 
     /// Opens the desktop's file dialog without stopping the window.
+    #[cfg(windows)]
+    fn pick_file(
+        &self,
+        save_as: Option<&str>,
+        job: impl FnOnce(PathBuf) -> FileJob + Send + 'static,
+    ) {
+        let (tx, save_as) = (self.files_tx.clone(), save_as.map(String::from));
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new();
+            let path = match save_as {
+                Some(name) => dialog.set_file_name(name).save_file(),
+                None => dialog.pick_file(),
+            };
+            if let Some(path) = path {
+                let _ = tx.send(job(path));
+            }
+        });
+    }
+
+    /// Opens the desktop's file dialog without stopping the window.
+    #[cfg(unix)]
     fn pick_file(
         &self,
         save_as: Option<&str>,
@@ -1260,7 +1279,7 @@ impl App {
                     r.entries.len(),
                     count(scan::Kind::Bool),
                     count(scan::Kind::Int),
-                    count(scan::Kind::String),
+                    count(scan::Kind::String) + count(scan::Kind::MsvcString),
                     count(scan::Kind::Log),
                 ));
                 ui.add(Label::new(mono(&format!("build {}", r.build))).selectable(true));
@@ -1317,7 +1336,12 @@ impl App {
     }
 
     fn open(&self, target: &str) {
-        if let Err(e) = Command::new("xdg-open").arg(target).spawn() {
+        let opener = if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
+        if let Err(e) = Command::new(opener).arg(target).spawn() {
             self.h
                 .lock()
                 .say(Level::Bad, format!("Cannot open {target}: {e}"));
@@ -1334,7 +1358,11 @@ impl App {
             dim(
                 ui,
                 &v.p,
-                "None found. Install Sober, Mocktail, Nightcap or Tophat, then restart Syringe.",
+                if cfg!(windows) {
+                    "None found. Install Roblox, then restart Syringe."
+                } else {
+                    "None found. Install Sober, Mocktail, Nightcap or Tophat, then restart Syringe."
+                },
             );
             return;
         }
@@ -1501,10 +1529,12 @@ impl App {
             {
                 self.h.send(Cmd::Links(links));
             }
-            ui.checkbox(
-                &mut n.auto_elevate,
-                "Ask for the administrator password when a client refuses access",
-            );
+            if cfg!(unix) {
+                ui.checkbox(
+                    &mut n.auto_elevate,
+                    "Ask for the administrator password when a client refuses access",
+                );
+            }
 
             section(ui, &v.p, "Syringe");
             ui.horizontal(|ui| {

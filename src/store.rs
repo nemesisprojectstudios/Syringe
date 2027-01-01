@@ -75,7 +75,8 @@ impl Default for Settings {
             watchdog_interval: 5.0,
             enforce_all_flags: true,
             auto_clear_json: true,
-            flag_files: false,
+            // The Windows client usually refuses changes to its memory.
+            flag_files: cfg!(windows),
             history_limit: 20,
             scheduled_apply_delay: 0.0,
             offset_dump_keep: 1,
@@ -148,18 +149,32 @@ pub fn now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
+#[cfg(unix)]
 pub fn config_dir() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config").join("syringe")
 }
 
+#[cfg(unix)]
 pub fn data_dir() -> PathBuf {
     xdg("XDG_DATA_HOME", ".local/share").join("syringe")
 }
 
+#[cfg(windows)]
+pub fn config_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("syringe")
+}
+
+#[cfg(windows)]
+pub fn data_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("syringe")
+}
+
+#[cfg(unix)]
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
+#[cfg(unix)]
 pub fn xdg(var: &str, fallback: &str) -> PathBuf {
     std::env::var_os(var)
         .map(PathBuf::from)
