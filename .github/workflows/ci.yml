@@ -1,0 +1,132 @@
+name: CI
+
+# Every push is checked. A pushed tag is also published, once all checks pass.
+# The builds go straight into a draft release, so no Actions artifacts are used.
+on: push
+
+permissions:
+  contents: read
+
+env:
+  # Cargo.toml expects Ramona in ../Ramona. Raise this together with Cargo.lock.
+  RAMONA_COMMIT: 79439cdf29b7d6faddbbcade2b92e6658c74050b
+  # Without this, the .exe needs the Visual C++ runtime installed.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+
+defaults:
+  run:
+    shell: bash
+    working-directory: Syringe
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: Syringe
+      - uses: actions/checkout@v7
+        with:
+          repository: nemesisprojectstudios/ramona
+          ref: ${{ env.RAMONA_COMMIT }}
+          path: Ramona
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Syringe
+          # Other runs cannot use the cache of a tag.
+          save-if: ${{ github.ref_type == 'branch' }}
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Create draft release
+        run: |
+          gh release view "$TAG" ||
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
+
+  build:
+    needs: draft
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: syringe
+            asset: syringe-x86_64-linux.tar.gz
+          - os: windows-latest
+            binary: syringe.exe
+            asset: syringe-x86_64-windows.zip
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    env:
+      BINARY: ${{ matrix.binary }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: Syringe
+      - uses: actions/checkout@v7
+        with:
+          repository: nemesisprojectstudios/ramona
+          ref: ${{ env.RAMONA_COMMIT }}
+          path: Ramona
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --locked --release
+      - name: Package
+        run: |
+          mkdir dist
+          cp "target/release/$BINARY" LICENSE README.md dist/
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$ASSET" "$BINARY" LICENSE README.md
+          else
+            tar czf "$ASSET" "$BINARY" LICENSE README.md
+          fi
+          sha256sum "$ASSET" > "$ASSET.sha256"
+      - name: Upload to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" "dist/$ASSET" "dist/$ASSET.sha256" --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --draft=false
