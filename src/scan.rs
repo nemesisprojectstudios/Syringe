@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use ramona::platform::Process;
 
 use crate::flags::{Type, bare, parse_bool, split_name};
-use crate::runtimes::client_regions;
+use crate::runtimes::client_memory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -172,7 +172,7 @@ pub(crate) fn read_u32(b: &[u8]) -> u32 {
 
 /// Reads the client image and lists its flags. `progress` gets 0.0..=1.0.
 pub fn scan(process: &Process, progress: &mut dyn FnMut(f32)) -> Result<Registry, String> {
-    let regions = client_regions(&process.regions()?);
+    let regions = client_memory(process)?;
     let total: u64 = regions.iter().map(|r| r.end - r.start).sum();
     let mut image = Image { blocks: Vec::new() };
     let mut done = 0;

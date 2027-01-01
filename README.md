@@ -15,6 +15,7 @@ Use a throwaway one.
 | Mocktail | yes | tested on Roblox 2.736 |
 | Nightcap | yes | refuses access; needs "Attach as administrator" |
 | Sober | yes | tested on Sober 1.9.0 with Roblox 2.750; needs "Attach as administrator" |
+| Windows: Tophat | yes | not tested on Windows; see below |
 | Windows: Roblox | yes | not tested on Windows; see below |
 | Windows: Bloxstrap, Fishstrap, Froststrap, Voidstrap, Plexity | yes | same |
 
@@ -43,6 +44,10 @@ original tool also writes through hidden system calls; Syringe does not. A
 refusal is shown in the log. "Attach as administrator" restarts Syringe with
 administrator rights, which may not help against Hyperion.
 
+Tophat runs Roblox's Android client on Windows too, without Hyperion. Syringe
+finds it once Tophat has been started, by its folder in `%APPDATA%`. To launch it
+from Syringe, let Tophat open Roblox links or put `tophat.exe` on `PATH`.
+
 ## Features
 
 - Flags: add, edit, search, sort, reorder, undo; status of each flag
@@ -57,7 +62,7 @@ administrator rights, which may not help against Hyperion.
 Differences from upstream: no ads, telemetry, anti-tamper code or hidden system
 calls. The Windows version changer is replaced by the runtime's own update. The
 frame cap change is off by default, and so is writing flag files on Linux. Text
-longer than 22 characters (Windows: 15) needs flag files.
+longer than 22 characters (Windows player: 15) needs flag files.
 
 ## Build
 

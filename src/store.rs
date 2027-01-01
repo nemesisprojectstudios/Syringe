@@ -149,6 +149,45 @@ pub fn now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
+/// C's struct tm. Windows fills only the numbers.
+#[repr(C)]
+struct Tm {
+    /// Second, minute, hour, day, month from 0, years since 1900, and others.
+    parts: [i32; 9],
+    offset: std::ffi::c_long,
+    zone: *const std::ffi::c_char,
+}
+
+unsafe extern "C" {
+    #[cfg(unix)]
+    fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+    #[cfg(windows)]
+    fn _localtime64_s(out: *mut Tm, time: *const i64) -> i32;
+}
+
+/// A Unix time as date and time of day in the user's time zone.
+pub fn local_time(time: f64) -> String {
+    let time = time as i64;
+    let mut tm = Tm {
+        parts: [0; 9],
+        offset: 0,
+        zone: std::ptr::null(),
+    };
+    #[cfg(unix)]
+    let ok = !unsafe { localtime_r(&time, &mut tm) }.is_null();
+    #[cfg(windows)]
+    let ok = unsafe { _localtime64_s(&mut tm, &time) } == 0;
+    if !ok {
+        return "unknown time".into();
+    }
+    let [second, minute, hour, day, month, year, ..] = tm.parts;
+    format!(
+        "{:04}-{:02}-{day:02} {hour:02}:{minute:02}:{second:02}",
+        year + 1900,
+        month + 1
+    )
+}
+
 #[cfg(unix)]
 pub fn config_dir() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config").join("syringe")
@@ -434,6 +473,18 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn local_time_matches_the_system() {
+        // Winter and summer, for zones that change their clocks.
+        for time in [1_700_000_000, 1_720_000_000] {
+            let mut date = std::process::Command::new("date");
+            let out = date.args(["-d", &format!("@{time}"), "+%F %T"]).output();
+            let expected = String::from_utf8(out.unwrap().stdout).unwrap();
+            assert_eq!(local_time(time as f64), expected.trim());
+        }
+    }
 
     fn store(name: &str) -> Store {
         let dir = std::env::temp_dir().join(format!("syringe-{name}-{}", std::process::id()));

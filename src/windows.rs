@@ -256,6 +256,12 @@ fn write_key(key: &str, name: &str, text: &str) -> Result<(), String> {
     })
 }
 
+/// What Windows runs for roblox: links now.
+pub fn link_commands() -> Vec<String> {
+    let commands = SCHEMES.iter().filter_map(|s| read_key(&command_key(s)));
+    commands.collect()
+}
+
 /// Makes Syringe open roblox: links; returns the commands it replaced, one
 /// line per scheme, or nothing if it had them already.
 pub fn take_links() -> Result<String, String> {

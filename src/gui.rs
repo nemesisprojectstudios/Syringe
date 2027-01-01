@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, ComboBox, CornerRadius, DragValue, FontId,
     Frame, Id, Label, Layout, Margin, Panel, Pos2, Rect, Response, RichText, ScrollArea, Sense,
@@ -16,7 +17,7 @@ use eframe::egui::{
 use crate::engine::{Capture, Cmd, Handle, Level, Link, dump_dir};
 use crate::flags::{self, Flag, Format, Status, Type, bare, infer_type};
 use crate::scan;
-use crate::store::{Enforcement, Merge, Preset, Settings, Sort, Theme};
+use crate::store::{Enforcement, Merge, Preset, Settings, Sort, Theme, local_time};
 
 struct Palette {
     dark: bool,
@@ -776,46 +777,45 @@ impl App {
             if ui.checkbox(&mut on, "").clicked() {
                 self.set_enabled(flag, on);
             }
-            let width = (ui.available_width() - 380.0).clamp(120.0, 460.0);
-            let color = if flag.enabled { p.text } else { p.dim };
-            ui.allocate_ui_with_layout(
-                vec2(width, 24.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_min_width(width);
+            // From the right edge inwards; the name gets what is left.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Room for the scroll bar.
+                ui.add_space(8.0);
+                ui.menu_button("…", |ui| {
+                    if ui.button("Back to the client's value").clicked() {
+                        self.h.send(Cmd::RevertToOriginal(flag.name.clone()));
+                        ui.close();
+                    }
+                    if let Some(original) = &flag.original_value {
+                        dim(ui, p, format!("Client's value: {original}"));
+                    }
+                    if ui.button("Copy name").clicked() {
+                        ui.ctx().copy_text(flag.name.clone());
+                        ui.close();
+                    }
+                    if ui.button("Remove").clicked() {
+                        self.remove_where(v, "Before removing", |f| f.name == flag.name);
+                        ui.close();
+                    }
+                });
+                let binds = [&flag.bind, &flag.unapply_bind];
+                let label = match binds.map(|b| b.as_str()) {
+                    ["", ""] => "Bind".to_string(),
+                    [a, ""] | ["", a] => a.to_string(),
+                    [a, b] => format!("{a}, {b}"),
+                };
+                self.bind_menu(ui, flag, &label);
+                let (text, color, why) = status_text(p, flag.status);
+                ui.add_sized(
+                    [82.0, 20.0],
+                    Label::new(RichText::new(text).color(color).size(12.0)),
+                )
+                .on_hover_text(why);
+                self.value_editor(ui, flag);
+                let color = if flag.enabled { p.text } else { p.dim };
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(Label::new(mono(&flag.name).color(color)).truncate());
-                },
-            );
-            self.value_editor(ui, flag);
-            let (text, color, why) = status_text(p, flag.status);
-            ui.add_sized(
-                [82.0, 20.0],
-                Label::new(RichText::new(text).color(color).size(12.0)),
-            )
-            .on_hover_text(why);
-            let binds = [&flag.bind, &flag.unapply_bind];
-            let label = match binds.map(|b| b.as_str()) {
-                ["", ""] => "Bind".to_string(),
-                [a, ""] | ["", a] => a.to_string(),
-                [a, b] => format!("{a}, {b}"),
-            };
-            self.bind_menu(ui, flag, &label);
-            ui.menu_button("…", |ui| {
-                if ui.button("Back to the client's value").clicked() {
-                    self.h.send(Cmd::RevertToOriginal(flag.name.clone()));
-                    ui.close();
-                }
-                if let Some(original) = &flag.original_value {
-                    dim(ui, p, format!("Client's value: {original}"));
-                }
-                if ui.button("Copy name").clicked() {
-                    ui.ctx().copy_text(flag.name.clone());
-                    ui.close();
-                }
-                if ui.button("Remove").clicked() {
-                    self.remove_where(v, "Before removing", |f| f.name == flag.name);
-                    ui.close();
-                }
+                });
             });
         });
         // Dropping on a row moves the dragged flag there.
@@ -928,7 +928,12 @@ impl App {
     }
 
     fn bind_menu(&mut self, ui: &mut Ui, flag: &Flag, label: &str) {
-        ui.menu_button(RichText::new(label).size(12.0), |ui| {
+        // One width for all, or the columns beside it would not line up.
+        let width = 84.0;
+        let button = Button::new(RichText::new(label).size(12.0))
+            .truncate()
+            .min_size(vec2(width, 0.0));
+        let menu = |ui: &mut Ui| {
             if ui
                 .button("Key that changes the value…")
                 .on_hover_text("Flips a bool, or steps through the values below")
@@ -957,7 +962,17 @@ impl App {
                 }
                 ui.close();
             }
-        });
+        };
+        ui.allocate_ui_with_layout(
+            vec2(width, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                MenuButton::from_button(button)
+                    .ui(ui, menu)
+                    .0
+                    .on_hover_text(label)
+            },
+        );
     }
 
     fn start_capture(&mut self, flag: Option<String>, toggle: bool) {
@@ -1359,7 +1374,7 @@ impl App {
                 ui,
                 &v.p,
                 if cfg!(windows) {
-                    "None found. Install Roblox, then restart Syringe."
+                    "None found. Install Roblox or Tophat, then restart Syringe."
                 } else {
                     "None found. Install Sober, Mocktail, Nightcap or Tophat, then restart Syringe."
                 },
@@ -1607,7 +1622,7 @@ impl App {
                         Level::Bad => v.p.bad,
                     };
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(mono(&ago(line.time)).color(v.p.dim));
+                        ui.label(mono(&local_time(line.time)).color(v.p.dim));
                         ui.add(Label::new(RichText::new(&line.text).color(color)).selectable(true));
                     });
                 }
@@ -1711,14 +1726,16 @@ impl App {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if let Some(label) = confirm
-                        && ui.button(label).clicked()
-                    {
-                        done = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        done = Some(false);
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(label) = confirm
+                            && ui.button(label).clicked()
+                        {
+                            done = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = Some(false);
+                        }
+                    });
                 });
             });
         match done {
@@ -2064,6 +2081,32 @@ mod tests {
         s.click("Delete…");
         s.click("Yes");
         assert!(s.app.h.lock().store.presets.is_empty());
+    }
+
+    #[test]
+    fn controls_sit_on_the_right() {
+        let mut s = Screen::open("layout");
+        for (name, value) in [("DFIntOne", "5"), ("DFIntWithAMuchLongerName", "7")] {
+            s.type_in("Flag name, e.g. DFIntExample", name);
+            s.type_in("Value", value);
+            s.click("Add");
+        }
+        s.app.h.lock().store.flags[0].bind = "A key with a very long name".into();
+        s.settle();
+        let x = |s: &Screen, text: &str| -> Vec<f32> {
+            let found = s.texts.iter().filter(|(t, _)| t == text);
+            found.map(|(_, pos)| pos.x).collect()
+        };
+        let menus = x(&s, "…");
+        assert_eq!(menus.len(), 2);
+        assert!(menus.iter().all(|x| *x > 1000.0), "{menus:?}");
+        assert!((x(&s, "5")[0] - x(&s, "7")[0]).abs() < 1.0);
+
+        s.click("More");
+        s.click("Remove all flags…");
+        let (cancel, yes) = (x(&s, "Cancel")[0], x(&s, "Yes")[0]);
+        // The window is 460 wide around the middle at 530.
+        assert!(530.0 < cancel && cancel < yes && yes > 700.0);
     }
 
     #[test]

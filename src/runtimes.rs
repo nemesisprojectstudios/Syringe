@@ -7,11 +7,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ramona::platform::{self, MemRegion, Process, ProcessInfo};
+use ramona::platform::{self, MemRegion, Process};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::flags::{Flag, Type, parse_bool};
+use crate::scan::{read_u32, read_u64};
 use crate::store::{config_dir, write_atomic};
 #[cfg(unix)]
 use crate::store::{home, xdg};
@@ -85,14 +86,13 @@ pub fn sandboxed(id: &str) -> Runtime {
     }
 }
 
-#[cfg(unix)]
-fn tophat(program: String) -> Runtime {
-    let data = xdg("XDG_DATA_HOME", ".local/share").join("Tophat");
+/// `config` and `data` are Tophat's own folders.
+fn tophat(program: String, config: &Path, data: &Path) -> Runtime {
     Runtime {
         id: "tophat".into(),
         name: "Tophat".into(),
         family: Family::Tophat,
-        flag_file: xdg("XDG_CONFIG_HOME", ".config").join("Tophat/fflags.json"),
+        flag_file: config.join("fflags.json"),
         app_data: data.join("android/data/files/appData"),
         current: data.join("payload_store/current.json"),
         command: vec![program, "launch".into()],
@@ -112,10 +112,14 @@ fn find_tophat() -> Option<String> {
     }
     let entry = xdg("XDG_DATA_HOME", ".local/share").join("applications/tophat.desktop");
     let text = std::fs::read_to_string(entry).ok()?;
-    let exec = text.lines().find_map(|l| l.strip_prefix("Exec="))?;
-    let program = match exec.strip_prefix('"') {
+    program_of(text.lines().find_map(|l| l.strip_prefix("Exec="))?)
+}
+
+/// The program a command line starts, if it exists.
+fn program_of(command: &str) -> Option<String> {
+    let program = match command.strip_prefix('"') {
         Some(rest) => rest.split('"').next()?,
-        None => exec.split_whitespace().next()?,
+        None => command.split_whitespace().next()?,
     };
     Path::new(program).is_file().then(|| program.to_string())
 }
@@ -146,14 +150,50 @@ pub fn detect() -> Vec<Runtime> {
         .filter(|id| installed(id))
         .map(|id| sandboxed(id))
         .collect();
-    out.extend(find_tophat().map(tophat));
+    out.extend(find_tophat().map(|program| {
+        tophat(
+            program,
+            &xdg("XDG_CONFIG_HOME", ".config").join("Tophat"),
+            &xdg("XDG_DATA_HOME", ".local/share").join("Tophat"),
+        )
+    }));
     out
 }
 
 /// Every installed runtime.
 #[cfg(windows)]
 pub fn detect() -> Vec<Runtime> {
-    std::env::var_os("LOCALAPPDATA").map_or_else(Vec::new, |d| windows_runtimes(Path::new(&d)))
+    let mut out =
+        std::env::var_os("LOCALAPPDATA").map_or_else(Vec::new, |d| windows_runtimes(Path::new(&d)));
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        // Tophat has no installer. What opens Roblox links tells where it is,
+        // or what did before Syringe took them.
+        let mut commands = crate::windows::link_commands();
+        let settings = std::fs::read_to_string(config_dir().join("settings.json"));
+        let settings: Value =
+            serde_json::from_str(&settings.unwrap_or_default()).unwrap_or_default();
+        let earlier = settings["previous_handler"].as_str().unwrap_or_default();
+        commands.extend(earlier.lines().map(String::from));
+        out.extend(windows_tophat(Path::new(&roaming), &commands));
+    }
+    out
+}
+
+/// Tophat below %APPDATA%, where it makes its folder at the first start.
+/// `commands` may start it; otherwise it has to be on PATH to be launched.
+pub fn windows_tophat(roaming: &Path, commands: &[String]) -> Option<Runtime> {
+    let folder = roaming.join("Tophat");
+    let program = commands
+        .iter()
+        .filter_map(|c| program_of(c))
+        .find(|p| is_tophat(p.rsplit(['\\', '/']).next().unwrap_or_default()))
+        .unwrap_or_else(|| "tophat.exe".into());
+    folder.is_dir().then(|| tophat(program, &folder, &folder))
+}
+
+fn is_tophat(file_name: &str) -> bool {
+    let name = file_name.to_ascii_lowercase();
+    name.starts_with("tophat") && name.ends_with(".exe")
 }
 
 const PLAYER: &str = "RobloxPlayerBeta.exe";
@@ -245,7 +285,7 @@ impl Runtime {
     }
 
     #[cfg(unix)]
-    fn owns(&self, p: &ProcessInfo) -> bool {
+    fn owns(&self, p: &platform::ProcessInfo) -> bool {
         let read = |f: &str| std::fs::read(format!("/proc/{}/{f}", p.pid)).unwrap_or_default();
         if self.family == Family::Tophat {
             let cmdline = read("cmdline");
@@ -398,16 +438,34 @@ pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
     })
 }
 
-/// Finds the running client. Its path tells which install it belongs to; when
-/// Windows refuses access, attaching reports why.
+/// Finds the running client. The player's path tells which install it belongs
+/// to; when Windows refuses access, attaching reports why.
 #[cfg(windows)]
 pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
-    let is_player = |p: &ProcessInfo| p.name.eq_ignore_ascii_case(PLAYER);
-    let pid = platform::list_processes()
-        .ok()?
-        .into_iter()
-        .find(is_player)?
-        .pid;
+    platform::list_processes().ok()?.iter().find_map(|p| {
+        let runtime = if p.name.eq_ignore_ascii_case(PLAYER) {
+            player_runtime(runtimes, p.pid)
+        } else if is_tophat(&p.name) {
+            // Its launcher window and web pages are processes of this name too.
+            let plays = match open_client(p.pid) {
+                Ok(process) => client_memory(&process).is_ok_and(|r| !r.is_empty()),
+                Err(_) => true,
+            };
+            runtimes
+                .iter()
+                .find(|r| plays && r.family == Family::Tophat)
+        } else {
+            None
+        }?;
+        Some(Game {
+            pid: p.pid,
+            runtime: runtime.id.clone(),
+        })
+    })
+}
+
+#[cfg(windows)]
+fn player_runtime(runtimes: &[Runtime], pid: u32) -> Option<&Runtime> {
     let maps = open_client(pid)
         .and_then(|p| p.regions())
         .unwrap_or_default();
@@ -418,20 +476,86 @@ pub fn find_game(runtimes: &[Runtime]) -> Option<Game> {
             .parent()
             .is_some_and(|dir| Path::new(path).starts_with(dir))
     };
-    let runtime = runtimes.iter().find(versions).or(runtimes.first())?;
-    Some(Game {
-        pid,
-        runtime: runtime.id.clone(),
+    let mut players = runtimes.iter().filter(|r| r.family == Family::Windows);
+    players.clone().find(versions).or_else(|| players.next())
+}
+
+/// Whether this is the Windows player, and not the Android client in Tophat.
+pub fn is_player(pid: u32) -> bool {
+    cfg!(windows) && platform::process_name(pid).is_some_and(|n| n.eq_ignore_ascii_case(PLAYER))
+}
+
+/// Access rights for the player: change, read and write its memory. Hyperion is
+/// reported to refuse requests that also ask to query the process (0x400), which
+/// Ramona does by default. Tophat has no such protection, and finding the client
+/// in it takes that query.
+const PLAYER_RIGHT: u32 = 0x38;
+
+pub fn open_client(pid: u32) -> Result<Process, String> {
+    Process::open_with(pid, is_player(pid).then_some(PLAYER_RIGHT))
+}
+
+/// The mappings of the Android client library in a runtime's process.
+pub fn client_memory(process: &Process) -> Result<Vec<MemRegion>, String> {
+    let all = process.regions()?;
+    Ok(if cfg!(windows) {
+        let read = |addr, buf: &mut [u8]| process.read(addr, buf).is_ok();
+        unnamed_client_regions(&all, &read)
+    } else {
+        client_regions(&all)
     })
 }
 
-/// Access rights for the client: change, read and write its memory. Hyperion is
-/// reported to refuse requests that also ask to query the process (0x400), which
-/// Ramona does by default.
-const CLIENT_RIGHT: Option<u32> = if cfg!(windows) { Some(0x38) } else { None };
+/// On Windows, Tophat copies the library into memory that has no name. Its own
+/// header, at the start, tells how long it is.
+pub fn unnamed_client_regions(
+    all: &[MemRegion],
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Vec<MemRegion> {
+    // Windows places every allocation at a multiple of this.
+    const GRANULARITY: u64 = 0x10000;
+    let readable = |r: &&MemRegion| r.name.is_empty() && r.perms.starts_with('r');
+    let starts = all
+        .iter()
+        .filter(readable)
+        .filter(|r| r.start % GRANULARITY == 0);
+    starts
+        .filter_map(|r| {
+            let mut head = [0; 0x1000];
+            let size = read(r.start, &mut head).then(|| client_size(&head))??;
+            let image = r.start..r.start.checked_add(size)?;
+            let inside = all.iter().filter(|r| image.contains(&r.start));
+            Some(inside.filter(readable).cloned().collect::<Vec<_>>())
+        })
+        // The library's file may be mapped as well, but not to run.
+        .find(|image| image.iter().any(|r| r.perms.contains('x')))
+        .unwrap_or_default()
+}
 
-pub fn open_client(pid: u32) -> Result<Process, String> {
-    Process::open_with(pid, CLIENT_RIGHT)
+/// Bytes an ELF library takes in memory, if its code is as large as the
+/// client's. `head` is its first page.
+fn client_size(head: &[u8; 0x1000]) -> Option<u64> {
+    const LOAD: u32 = 1;
+    const EXECUTE: u32 = 1;
+    const ENTRY: usize = 56;
+    if !head.starts_with(b"\x7fELF\x02\x01") {
+        return None;
+    }
+    let table = head.get(usize::try_from(read_u64(&head[32..])).ok()?..)?;
+    let count = usize::from(u16::from_le_bytes([head[56], head[57]]));
+    let loads = table
+        .as_chunks::<ENTRY>()
+        .0
+        .iter()
+        .take(count)
+        .filter(|e| read_u32(&e[..]) == LOAD);
+    let code = loads
+        .clone()
+        .any(|e| read_u32(&e[4..]) & EXECUTE != 0 && read_u64(&e[40..]) >= MIN_CLIENT_CODE);
+    let end = loads
+        .filter_map(|e| read_u64(&e[16..]).checked_add(read_u64(&e[40..])))
+        .max()?;
+    code.then_some(end)
 }
 
 /// The mappings of the Windows player's own image.
@@ -831,6 +955,93 @@ mod tests {
             assert_eq!(v, json!({"FFlagA": "True", "DFIntB": "1"}));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_tophat_on_windows() {
+        let dir = std::env::temp_dir().join(format!("syringe-hat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(windows_tophat(&dir, &[]).is_none());
+        let exe = dir.join("my apps/Tophat.exe");
+        let manifest = dir.join("Tophat/payload_store/current.json");
+        write_atomic(&exe, b"").unwrap();
+        write_atomic(&manifest, br#"{"version_name": "2.750"}"#).unwrap();
+        assert_eq!(windows_tophat(&dir, &[]).unwrap().command[0], "tophat.exe");
+
+        let exe = exe.to_string_lossy().into_owned();
+        let commands = [String::new(), format!("\"{exe}\" open \"%1\"")];
+        let r = windows_tophat(&dir, &commands).unwrap();
+        assert_eq!(r.command, [exe.as_str(), "launch"]);
+        assert_eq!(r.roblox_version().as_deref(), Some("2.750"));
+        r.write_flags(&[&Flag::new("FFlagA", "True")], &mut Managed::new())
+            .unwrap();
+        let text = std::fs::read_to_string(dir.join("Tophat/fflags.json")).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v, json!({"FFlagA": "true"}));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_client_in_unnamed_memory() {
+        const MB: u64 = 1 << 20;
+        let header = |code: u64| {
+            let mut head = vec![0u8; 0x1000];
+            head[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            head[32] = 64;
+            head[56] = 3;
+            // Type, flags, address, size in memory.
+            let segments = [
+                (1u32, 4u32, 0, 5 * MB),
+                (1, 5, 5 * MB, code),
+                (1, 6, 5 * MB + code, 9 * MB),
+            ];
+            for (i, (kind, flags, address, size)) in segments.into_iter().enumerate() {
+                let at = 64 + i * 56;
+                head[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+                head[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+                head[at + 16..at + 24].copy_from_slice(&address.to_le_bytes());
+                head[at + 40..at + 48].copy_from_slice(&size.to_le_bytes());
+            }
+            head
+        };
+        let region = |start: u64, size: u64, perms: &str| MemRegion {
+            start: start * MB,
+            end: (start + size) * MB,
+            perms: perms.into(),
+            name: String::new(),
+        };
+        let client = [
+            region(1000, 5, "r--"),
+            region(1005, 110, "r-x"),
+            region(1115, 8, "rw-"),
+            region(1123, 1, "---"),
+        ];
+        let all = [
+            // The same file, mapped only to read; then a small library.
+            &[
+                region(100, 124, "r--"),
+                region(300, 5, "r--"),
+                region(305, 2, "r-x"),
+            ][..],
+            &client,
+            // Somebody else's memory right behind it.
+            &[region(1124, 50, "rw-")],
+        ]
+        .concat();
+        let read = |addr: u64, buf: &mut [u8]| {
+            let head = match addr / MB {
+                100 | 1000 => header(110 * MB),
+                300 => header(2 * MB),
+                _ => return false,
+            };
+            buf.copy_from_slice(&head);
+            true
+        };
+        let found = unnamed_client_regions(&all, &read);
+        let starts =
+            |regions: &[MemRegion]| -> Vec<u64> { regions.iter().map(|r| r.start).collect() };
+        assert_eq!(starts(&found), starts(&client[..3]));
+        assert!(unnamed_client_regions(&all[..3], &read).is_empty());
     }
 
     #[test]

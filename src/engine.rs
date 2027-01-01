@@ -205,7 +205,7 @@ impl Engine {
         }
         let names: Vec<&str> = shared.runtimes.iter().map(|r| r.name.as_str()).collect();
         let found = if names.is_empty() && cfg!(windows) {
-            "No Roblox player is installed".to_string()
+            "Neither Roblox nor Tophat is installed".to_string()
         } else if names.is_empty() {
             "No supported runtime is installed (Sober, Mocktail, Nightcap, Tophat)".to_string()
         } else {
@@ -495,7 +495,7 @@ impl Engine {
             let mut s = self.handle.lock();
             s.link = Link::NeedsAdmin(game.clone());
             s.say(Level::Bad, e.clone());
-            if cfg!(windows) {
+            if runtimes::is_player(game.pid) {
                 s.say(
                     Level::Warn,
                     "Roblox's own protection may refuse every program, also as administrator. \
@@ -1186,9 +1186,9 @@ pub fn open_store() -> Store {
     Store::open(config_dir())
 }
 
-/// Lists the flags of the client this system runs.
+/// Lists the flags of the client in this process.
 pub fn read_registry(process: &Process, progress: &mut dyn FnMut(f32)) -> Result<Registry, String> {
-    if cfg!(windows) {
+    if runtimes::is_player(process.pid()) {
         crate::scan_windows::scan(process, progress)
     } else {
         scan::scan(process, progress)
